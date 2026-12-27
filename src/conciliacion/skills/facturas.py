@@ -475,7 +475,7 @@ class FacturasSkill(BaseSkill):
                             severidad=Severidad.CRITICA,
                             categoria="ARCHIVO_CORRUPTO",
                             descripcion=(
-                                f"No se pudo abrir '{path.name}' (PDF corrupto o truncado: {exc})."
+                                f"No se pudo abrir '{path.name}' (archivo PDF corrupto o truncado)."
                             ),
                             referencia=path.name,
                             accion_sugerida="Solicitar reenvío del comprobante legible al proveedor.",

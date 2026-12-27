@@ -135,12 +135,12 @@ def normalizar_tipo_comprobante(raw: str | None, *, codigo_afip: str | None = No
             return TipoComprobante.ND_B
         if t.endswith(" C") or " C " in t or t == "NDC":
             return TipoComprobante.ND_C
-    # Facturas
-    if t in {"FA", "FACTURA A", "FACT A", "FACT. (A)", "F A"} or "FACTURA A" in t or "(A)" in t:
+    # Facturas (admite prefijo tipo 'FA 0001-00013556')
+    if t in {"FA", "FACTURA A", "FACT A", "FACT. (A)", "F A"} or t.startswith("FA ") or "FACTURA A" in t or "(A)" in t:
         return TipoComprobante.FA
-    if t in {"FB", "FACTURA B", "FACT B", "FACT. (B)", "F B"} or "FACTURA B" in t or "(B)" in t:
+    if t in {"FB", "FACTURA B", "FACT B", "FACT. (B)", "F B"} or t.startswith("FB ") or "FACTURA B" in t or "(B)" in t:
         return TipoComprobante.FB
-    if t in {"FC", "FACTURA C", "FACT C", "FACT. (C)", "F C"} or "FACTURA C" in t or "(C)" in t:
+    if t in {"FC", "FACTURA C", "FACT C", "FACT. (C)", "F C"} or t.startswith("FC ") or "FACTURA C" in t or "(C)" in t:
         return TipoComprobante.FC
 
     return TipoComprobante.OTRO

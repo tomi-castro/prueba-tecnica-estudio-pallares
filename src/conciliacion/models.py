@@ -56,6 +56,7 @@ class EstadoConciliacionCompra(str, Enum):
     SOLO_EN_FACTURAS = "SOLO_EN_FACTURAS"
     DUPLICADO_EN_LIBRO = "DUPLICADO_EN_LIBRO"
     FUERA_DE_PERIODO = "FUERA_DE_PERIODO"
+    OTRO_RECEPTOR = "OTRO_RECEPTOR"
 
 
 class EstadoPago(str, Enum):
@@ -65,6 +66,7 @@ class EstadoPago(str, Enum):
     PAGO_RECHAZADO = "PAGO_RECHAZADO"
     PAGO_DUPLICADO = "PAGO_DUPLICADO"
     COMPENSADA_NC = "COMPENSADA_NC"
+    SALDO_A_FAVOR = "SALDO_A_FAVOR"
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +224,10 @@ class ItemConciliacionCompra(BaseModel):
     estado: EstadoConciliacionCompra
     registro_libro: RegistroLibro | None = None
     comprobante: Comprobante | None = None
+    ajuste_neto: Decimal = Decimal("0.00")
+    ajuste_no_gravado: Decimal = Decimal("0.00")
+    ajuste_iva: Decimal = Decimal("0.00")
+    ajuste_percepciones: Decimal = Decimal("0.00")
     diferencia_total: Decimal = Decimal("0.00")
     diferencias_detalle: list[str] = Field(default_factory=list)
     explicacion_ia: str = ""
@@ -243,19 +249,25 @@ class ImputacionPago(BaseModel):
 class ItemConciliacionPago(BaseModel):
     """Estado de pago consolidado de una factura exigible (noviembre u octubre)."""
 
-    origen: str  # "NOVIEMBRE" | "PENDIENTE_OCTUBRE"
+    origen: str  # "NOVIEMBRE" | "PENDIENTE_OCTUBRE" | "DICIEMBRE"
     clave_comprobante: str
     cuit: str
     proveedor: str
     fecha_comprobante: date | None = None
     moneda: Moneda = Moneda.ARS
     total_factura: Decimal = Decimal("0.00")
+    total_ars_contabilizado: Decimal = Decimal("0.00")
+    pagado_a_cuenta_octubre: Decimal = Decimal("0.00")
     retenciones_aplicadas: Decimal = Decimal("0.00")
     notas_credito_aplicadas: Decimal = Decimal("0.00")
     neto_a_pagar: Decimal = Decimal("0.00")
+    pagado_en_noviembre: Decimal = Decimal("0.00")
+    pagado_en_diciembre: Decimal = Decimal("0.00")
     total_pagado_banco: Decimal = Decimal("0.00")
+    saldo_al_cierre_nov: Decimal = Decimal("0.00")
     saldo_pendiente: Decimal = Decimal("0.00")
     diferencia_cambio: Decimal = Decimal("0.00")
+    periodo_pago: str = "PENDIENTE"  # "2026-11" | "2026-12" | "2026-11 y 2026-12" | "PENDIENTE" | "COMPENSADA"
     estado: EstadoPago = EstadoPago.PENDIENTE
     imputaciones: list[ImputacionPago] = Field(default_factory=list)
     observaciones: list[str] = Field(default_factory=list)

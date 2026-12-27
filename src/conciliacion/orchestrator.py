@@ -98,18 +98,67 @@ class OrquestadorCierre:
 
     def _verificar_invariantes(self, state: CierreMensualState) -> None:
         """Controla consistencia contable global antes de emitir el Excel final."""
-        # Ejemplo de invariante: un mismo Nro. de operación bancaria no debería
-        # aplicarse con monto mayor al débito real (se completará al implementar pagos).
-        vistos: dict[str, int] = {}
+        from collections import defaultdict
+        from decimal import Decimal
+        from conciliacion.models import CategoriaMovimientoBanco
+
+        pagos_efectivos = {
+            m.nro_operacion: m
+            for m in state.movimientos_banco
+            if m.categoria == CategoriaMovimientoBanco.PAGO_PROVEEDOR and not m.anulado_por_rechazo
+        }
+        if not pagos_efectivos or not state.conciliacion_pagos:
+            return
+
+        aplicado_por_op: dict[str, Decimal] = defaultdict(lambda: Decimal("0.00"))
         for item in state.conciliacion_pagos:
             for imp in item.imputaciones:
                 if imp.nro_operacion_banco:
-                    vistos[imp.nro_operacion_banco] = vistos.get(imp.nro_operacion_banco, 0) + 1
+                    # En facturas EUR canceladas en ARS, la imputación guarda EUR mientras el banco guarda ARS
+                    if imp.moneda == pagos_efectivos.get(imp.nro_operacion_banco, None).moneda if imp.nro_operacion_banco in pagos_efectivos else False:
+                        aplicado_por_op[imp.nro_operacion_banco] += imp.monto_aplicado
+                    else:
+                        aplicado_por_op[imp.nro_operacion_banco] += pagos_efectivos[imp.nro_operacion_banco].debito
 
-        # Nota: un pago agrupado puede cancelar varias facturas, por eso acá solo dejamos
-        # el gancho para validar que la suma aplicada por operación <= importe del débito.
-        if state.hallazgos:
-            logger.info("Invariantes revisadas. Hallazgos acumulados: %d", len(state.hallazgos))
+        # 1. Ninguna operación bancaria puede aplicarse por más que su importe debitado
+        for op, total_aplicado in aplicado_por_op.items():
+            mov = pagos_efectivos.get(op)
+            if mov and total_aplicado > mov.debito + Decimal("1.00"):
+                state.hallazgos.append(
+                    Hallazgo(
+                        origen_skill="orquestador",
+                        severidad=Severidad.CRITICA,
+                        categoria="INVARIANTE_SOBREIMPUTACION",
+                        descripcion=(
+                            f"Operación bancaria {op} aplicada por {total_aplicado:,.2f} "
+                            f"supera el débito real {mov.debito:,.2f}."
+                        ),
+                        referencia=f"OP {op}",
+                    )
+                )
+
+        # 2. Todo pago efectivo debe estar asignado o listado en pagos_no_identificados
+        no_id_ops = {m.nro_operacion for m in state.pagos_no_identificados}
+        huerfanos = set(pagos_efectivos.keys()) - set(aplicado_por_op.keys()) - no_id_ops
+        if huerfanos:
+            state.hallazgos.append(
+                Hallazgo(
+                    origen_skill="orquestador",
+                    severidad=Severidad.CRITICA,
+                    categoria="INVARIANTE_PAGOS_NO_CONTABILIZADOS",
+                    descripcion=f"Hay {len(huerfanos)} pago(s) bancarios sin clasificar: {sorted(huerfanos)}.",
+                    referencia="orquestador",
+                )
+            )
+
+        logger.info(
+            "Invariantes contables verificadas: %d/%d pagos efectivos contabilizados (%d asignados, %d sin identificar). Hallazgos: %d",
+            len(aplicado_por_op) + len(no_id_ops),
+            len(pagos_efectivos),
+            len(aplicado_por_op),
+            len(no_id_ops),
+            len(state.hallazgos),
+        )
 
     def run(self) -> CierreMensualState:
         """Ejecuta el pipeline agéntico completo con escalamiento de casos ambiguos."""

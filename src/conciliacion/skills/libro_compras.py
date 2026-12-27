@@ -149,7 +149,13 @@ class LibroComprasSkill(BaseSkill):
             cuit = normalizar_cuit(ws.cell(r, 4).value)
             total = parsear_decimal(ws.cell(r, 6).value)
             pagado = parsear_decimal(ws.cell(r, 7).value)
-            saldo = parsear_decimal(ws.cell(r, 8).value)
+            saldo_raw = ws.cell(r, 8).value
+            # Columna H contiene fórmula (=F-G) sin caché en openpyxl; calculamos si viene vacía
+            saldo = (
+                parsear_decimal(saldo_raw)
+                if saldo_raw is not None
+                else (total - pagado).quantize(Decimal("0.01"))
+            )
             state.pendientes_octubre.append(
                 PendienteOctubre(
                     fila_excel=r,
