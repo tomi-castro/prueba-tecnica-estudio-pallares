@@ -50,14 +50,14 @@ class _ComprobanteVisionSchema(BaseModel):
         default="", description="Si es NC/ND, tipo y número de factura asociada"
     )
     moneda: str = Field(default="ARS", description="ARS, USD o EUR")
-    tipo_cambio: str = Field(default="", description="Tipo de cambio si figura en la factura")
-    neto_gravado: str = Field(default="0.00", description="Importe neto gravado numérico")
-    no_gravado_exento: str = Field(
-        default="0.00", description="Importe no gravado / exento / subtotal sin IVA"
+    tipo_cambio: float | None = Field(default=None, description="Tipo de cambio numérico solo si figura en la factura; si no, null")
+    neto_gravado: float = Field(default=0.0, description="Importe neto gravado numérico (positivo)")
+    no_gravado_exento: float = Field(
+        default=0.0, description="Importe no gravado / exento / subtotal sin IVA (positivo)"
     )
-    iva: str = Field(default="0.00", description="Suma total de IVA discriminado")
-    percepciones: str = Field(default="0.00", description="Otros tributos / percepciones")
-    total: str = Field(description="Importe total del comprobante")
+    iva: float = Field(default=0.0, description="Suma total de IVA discriminado (positivo)")
+    percepciones: float = Field(default=0.0, description="Otros tributos / percepciones (positivo)")
+    total: float = Field(description="Importe total del comprobante (positivo)")
     observaciones: str = Field(default="", description="Notas relevantes si algo es poco legible")
 
 
@@ -269,7 +269,11 @@ def _schema_a_comprobante(archivo: str, data: _ComprobanteVisionSchema) -> Compr
         apv, anum = normalizar_pv_numero(data.comprobante_asociado)
         asoc_norm = f"{at.value} {apv}-{anum}" if (apv and anum) else data.comprobante_asociado
 
-    tc = parsear_decimal(data.tipo_cambio) if data.tipo_cambio.strip() else None
+    tc = (
+        parsear_decimal(data.tipo_cambio)
+        if data.tipo_cambio is not None and data.tipo_cambio > 0
+        else None
+    )
     obs = [data.observaciones] if data.observaciones.strip() else []
     return Comprobante(
         archivo=archivo,
@@ -284,7 +288,7 @@ def _schema_a_comprobante(archivo: str, data: _ComprobanteVisionSchema) -> Compr
         cae=re.sub(r"\D", "", data.cae),
         comprobante_asociado=asoc_norm,
         moneda=normalizar_moneda(data.moneda),
-        tipo_cambio=tc if (tc and tc > Decimal("0.00")) else None,
+        tipo_cambio=tc,
         neto_gravado=parsear_decimal(data.neto_gravado),
         no_gravado_exento=parsear_decimal(data.no_gravado_exento),
         iva=parsear_decimal(data.iva),
@@ -395,14 +399,25 @@ class FacturasSkill(BaseSkill):
         if not self.llm.enabled:
             return None
 
-        mime = "application/pdf" if path.suffix.lower() == ".pdf" else "image/jpeg"
-        if path.suffix.lower() == ".png":
+        if path.suffix.lower() == ".pdf":
+            # Renderizar primera página escaneada a PNG (180 DPI) acelera y estabiliza Vision LLM
+            doc = pymupdf.open(path)
+            try:
+                file_bytes = doc[0].get_pixmap(dpi=180).tobytes("png")
+            finally:
+                doc.close()
             mime = "image/png"
+        elif path.suffix.lower() == ".png":
+            file_bytes = path.read_bytes()
+            mime = "image/png"
+        else:
+            file_bytes = path.read_bytes()
+            mime = "image/jpeg"
 
         extracted = self.llm.extract_structured(
             prompt=_VISION_PROMPT,
             response_schema=_ComprobanteVisionSchema,
-            file_bytes=path.read_bytes(),
+            file_bytes=file_bytes,
             mime_type=mime,
         )
         if extracted is None:

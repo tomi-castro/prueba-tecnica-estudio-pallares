@@ -39,7 +39,7 @@ class Settings:
     cuit_empresa: str = "30-63380612-9"
     razon_social_empresa: str = "DISTRIBUIDORA ANDINA S.A."
     llm_provider: str = "gemini"
-    llm_model: str = "gemini-2.5-flash"
+    llm_model: str = "gemini-3.5-flash-lite"
     gemini_api_key: str | None = None
 
     @property
@@ -77,6 +77,6 @@ class Settings:
         return cls(
             base_dir=root,
             llm_provider=os.getenv("LLM_PROVIDER", "gemini").strip().lower(),
-            llm_model=os.getenv("LLM_MODEL", "gemini-2.5-flash").strip(),
+            llm_model=os.getenv("LLM_MODEL", "gemini-3.5-flash-lite").strip(),
             gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
         )

@@ -91,12 +91,14 @@ def test_ingesta_banco_y_retenciones() -> None:
     assert all(m.cuit_detectado == "30-79666137-3" for m in pagos_usd)
 
 
-def test_ingesta_facturas_digitales() -> None:
+def test_ingesta_facturas_digitales(monkeypatch) -> None:
     settings = Settings.from_env()
-    # Forzamos modo determinista (sin API key) para test unitario offline reproducible
+    # Forzamos modo determinista (sin API key ni caché previa) para test unitario offline reproducible
     settings_offline = Settings(base_dir=settings.base_dir, gemini_api_key=None)
+    skill = FacturasSkill(settings_offline, LLMClient(settings_offline))
+    monkeypatch.setattr(skill, "_cargar_cache", lambda: {})
     state = CierreMensualState()
-    res = FacturasSkill(settings_offline, LLMClient(settings_offline)).run(state)
+    res = skill.run(state)
 
     assert res.ok
     assert res.metricas["corruptos"] == 1
