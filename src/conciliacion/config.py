@@ -30,11 +30,28 @@ def _load_dotenv_file(env_path: Path) -> None:
             os.environ[key] = value
 
 
+def _detectar_base_dir() -> Path:
+    """Resuelve la raíz del proyecto tanto en instalación editable como en site-packages (Docker)."""
+    env_dir = os.getenv("CONCILIACION_BASE_DIR")
+    if env_dir:
+        return Path(env_dir).resolve()
+
+    candidato_pkg = Path(__file__).resolve().parents[2]
+    if (candidato_pkg / "data").is_dir():
+        return candidato_pkg
+
+    cwd = Path.cwd().resolve()
+    if (cwd / "data").is_dir():
+        return cwd
+
+    return candidato_pkg
+
+
 @dataclass(frozen=True)
 class Settings:
     """Configuración centralizada de rutas y parámetros de ejecución."""
 
-    base_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parents[2])
+    base_dir: Path = field(default_factory=_detectar_base_dir)
     periodo_cierre: str = "2026-11"
     cuit_empresa: str = "30-63380612-9"
     razon_social_empresa: str = "DISTRIBUIDORA ANDINA S.A."
@@ -72,7 +89,7 @@ class Settings:
 
     @classmethod
     def from_env(cls, base_dir: Path | None = None) -> Settings:
-        root = base_dir or Path(__file__).resolve().parents[2]
+        root = base_dir or _detectar_base_dir()
         _load_dotenv_file(root / ".env")
         return cls(
             base_dir=root,
