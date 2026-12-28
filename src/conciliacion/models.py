@@ -320,3 +320,13 @@ class CierreMensualState(BaseModel):
     def pagos_efectivos_proveedores(self) -> list[MovimientoBancario]:
         """Movimientos de pago a proveedores no anulados por rechazo."""
         return [m for m in self.movimientos_banco if m.es_pago_proveedor_efectivo]
+
+    def buscar_tc_bna(self, fecha: date | None) -> tuple[Decimal | None, date | None]:
+        """Devuelve (tc_vendedor, fecha_cotizacion) USD BNA para la fecha o el último día hábil anterior."""
+        if not fecha or not self.cotizaciones:
+            return (None, None)
+        anteriores = [c for c in self.cotizaciones if c.fecha <= fecha]
+        if not anteriores:
+            return (None, None)
+        elegida = max(anteriores, key=lambda c: c.fecha)
+        return (elegida.vendedor, elegida.fecha)

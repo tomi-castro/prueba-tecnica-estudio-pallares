@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+import hashlib
+import json
+from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -38,10 +41,38 @@ class BaseSkill(ABC):
     """Interfaz común de los agentes/skills del sistema."""
 
     metadata: SkillMetadata
+    _cache_filename: str | None = None
 
     def __init__(self, settings: Settings, llm: LLMClient) -> None:
         self.settings = settings
         self.llm = llm
+
+    @property
+    def _cache_path(self) -> Path:
+        if not self._cache_filename:
+            raise NotImplementedError(f"{self.__class__.__name__} no definió _cache_filename.")
+        return self.settings.base_dir / ".cache" / self._cache_filename
+
+    @staticmethod
+    def _hash_payload(payload: Any) -> str:
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def _cargar_cache(self) -> dict[str, Any]:
+        if not self._cache_path.exists():
+            return {}
+        try:
+            data = json.loads(self._cache_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _guardar_cache(self, data: dict[str, Any]) -> None:
+        self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+        self._cache_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
 
     @abstractmethod
     def run(self, state: CierreMensualState) -> SkillResult:

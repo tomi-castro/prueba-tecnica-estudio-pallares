@@ -3,21 +3,18 @@
 from __future__ import annotations
 
 import calendar
-import hashlib
 import itertools
 import json
 import logging
 import re
 from datetime import date
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from conciliacion.models import (
     CierreMensualState,
-    Cotizacion,
     EstadoConciliacionCompra,
     EstadoPago,
     Hallazgo,
@@ -77,7 +74,7 @@ Reglas estrictas:
 
 
 # ===========================================================================
-# 2. Utilidades puras de fechas, cotizaciones y parseo de referencias
+# 2. Utilidades puras de fechas y parseo de referencias
 # ===========================================================================
 
 
@@ -87,15 +84,6 @@ def _ultimo_dia_periodo(periodo: str) -> date:
     anio, mes = int(anio_str), int(mes_str)
     ultimo_dia = calendar.monthrange(anio, mes)[1]
     return date(anio, mes, ultimo_dia)
-
-
-def _buscar_tc_bna(cotizaciones: list[Cotizacion], fecha: date | None) -> Decimal | None:
-    if not fecha or not cotizaciones:
-        return None
-    anteriores = [c for c in cotizaciones if c.fecha <= fecha]
-    if not anteriores:
-        return None
-    return max(anteriores, key=lambda c: c.fecha).vendedor
 
 
 def _extraer_pv_num_referencia(ref: str) -> tuple[str, str]:
@@ -128,10 +116,7 @@ class ConciliacionPagosSkill(BaseSkill):
         uses_llm=True,
         depends_on=["conciliacion_compras", "banco_retenciones"],
     )
-
-    @property
-    def _cache_path(self) -> Path:
-        return self.settings.base_dir / ".cache" / "pagos_agente.json"
+    _cache_filename = "pagos_agente.json"
 
     # ------------------------------------------------------------------
     # Etapa A: Construcción del universo de facturas exigibles, NC y Retenciones
@@ -588,15 +573,12 @@ class ConciliacionPagosSkill(BaseSkill):
             return []
 
         body = {"pagos_sin_asignar": pagos_payload, "facturas_abiertas": facturas_payload}
-        cache_key = hashlib.sha256(
-            json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8")
-        ).hexdigest()[:16]
+        cache_key = self._hash_payload(body)
 
-        if self._cache_path.exists():
+        cached = self._cargar_cache()
+        if cache_key in cached:
             try:
-                cached = json.loads(self._cache_path.read_text(encoding="utf-8"))
-                if cache_key in cached:
-                    return _LoteResolucionPagosLLM.model_validate(cached[cache_key]).resoluciones
+                return _LoteResolucionPagosLLM.model_validate(cached[cache_key]).resoluciones
             except Exception:
                 pass
 
@@ -608,11 +590,7 @@ class ConciliacionPagosSkill(BaseSkill):
         if lote is None:
             return []
 
-        self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-        self._cache_path.write_text(
-            json.dumps({cache_key: lote.model_dump(mode="json")}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        self._guardar_cache({cache_key: lote.model_dump(mode="json")})
         return lote.resoluciones
 
     def _validar_y_aplicar_propuesta_llm(
@@ -745,13 +723,13 @@ class ConciliacionPagosSkill(BaseSkill):
     def _calcular_diferencia_cambio_usd(
         self,
         it: ItemConciliacionPago,
-        cotizaciones: list[Cotizacion],
+        state: CierreMensualState,
     ) -> None:
         if it.moneda != Moneda.USD or not it.imputaciones or it.total_ars_contabilizado <= Decimal("0.00"):
             return
         ars_al_pago = Decimal("0.00")
         for imp in it.imputaciones:
-            tc_pago = _buscar_tc_bna(cotizaciones, imp.fecha_pago)
+            tc_pago, _ = state.buscar_tc_bna(imp.fecha_pago)
             if tc_pago is not None:
                 ars_al_pago += (imp.monto_aplicado * tc_pago).quantize(Decimal("0.01"))
         if ars_al_pago > Decimal("0.00"):
@@ -866,7 +844,7 @@ class ConciliacionPagosSkill(BaseSkill):
             )
             it.saldo_pendiente = (it.neto_a_pagar - tot_pag).quantize(Decimal("0.01"))
 
-            self._calcular_diferencia_cambio_usd(it, state.cotizaciones)
+            self._calcular_diferencia_cambio_usd(it, state)
             self._clasificar_estado_pago(
                 state, it, pag_nov, pag_dic, tot_pag, emitir_hallazgos=emitir_hallazgos
             )

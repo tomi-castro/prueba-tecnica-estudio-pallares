@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 import openpyxl
@@ -159,10 +157,7 @@ class ReporteAuditorSkill(BaseSkill):
         uses_llm=True,
         depends_on=["conciliacion_compras", "conciliacion_pagos"],
     )
-
-    @property
-    def _cache_path(self) -> Path:
-        return self.settings.base_dir / ".cache" / "resumen_ejecutivo.json"
+    _cache_filename = "resumen_ejecutivo.json"
 
     # ------------------------------------------------------------------
     # Resumen ejecutivo IA (con guardrail numérico + fallback determinista)
@@ -309,18 +304,12 @@ class ReporteAuditorSkill(BaseSkill):
         tot = self._calcular_totales_resumen(state)
         resumen_data, importes_permitidos = self._construir_payload_resumen(state, tot)
 
-        payload = json.dumps(resumen_data, ensure_ascii=False, sort_keys=True)
-        cache_key = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
-
-        if self._cache_path.exists():
-            try:
-                cached = json.loads(self._cache_path.read_text(encoding="utf-8"))
-                if cache_key in cached:
-                    texto_cache = _limpiar_markdown(str(cached[cache_key]))
-                    if not _validar_importes_resumen(texto_cache, importes_permitidos):
-                        return texto_cache
-            except Exception:
-                pass
+        cache_key = self._hash_payload(resumen_data)
+        cached = self._cargar_cache()
+        if cache_key in cached:
+            texto_cache = _limpiar_markdown(str(cached[cache_key]))
+            if not _validar_importes_resumen(texto_cache, importes_permitidos):
+                return texto_cache
 
         if self.llm.enabled:
             texto = self.llm.generate_text(
@@ -331,11 +320,7 @@ class ReporteAuditorSkill(BaseSkill):
                 limpio = _limpiar_markdown(texto)
                 invalidos = _validar_importes_resumen(limpio, importes_permitidos)
                 if not invalidos:
-                    self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    self._cache_path.write_text(
-                        json.dumps({cache_key: limpio}, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
-                    )
+                    self._guardar_cache({cache_key: limpio})
                     return limpio
                 logger.warning(
                     "Resumen IA descartado por importes alterados/no auditados: %s. Usando resumen determinista.",

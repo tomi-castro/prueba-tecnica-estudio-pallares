@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -404,22 +403,7 @@ class FacturasSkill(BaseSkill):
         uses_llm=True,
         depends_on=[],
     )
-
-    @property
-    def _cache_path(self) -> Path:
-        return self.settings.base_dir / ".cache" / "facturas_vision.json"
-
-    def _cargar_cache(self) -> dict[str, dict[str, Any]]:
-        if not self._cache_path.exists():
-            return {}
-        try:
-            return json.loads(self._cache_path.read_text(encoding="utf-8"))
-        except Exception:
-            return {}
-
-    def _guardar_cache(self, cache: dict[str, dict[str, Any]]) -> None:
-        self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-        self._cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+    _cache_filename = "facturas_vision.json"
 
     def _registrar_hallazgo(
         self,

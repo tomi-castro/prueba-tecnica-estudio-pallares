@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections import Counter, defaultdict
-from datetime import date
 from decimal import Decimal
-from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -16,7 +13,6 @@ from pydantic import BaseModel, Field
 from conciliacion.models import (
     CierreMensualState,
     Comprobante,
-    Cotizacion,
     EstadoConciliacionCompra,
     Hallazgo,
     ItemConciliacionCompra,
@@ -57,22 +53,8 @@ No inventes números: basate exclusivamente en los datos proporcionados."""
 
 
 # ===========================================================================
-# 2. Utilidades puras de cotizaciones y comparación columna por columna
+# 2. Utilidades puras de comparación columna por columna
 # ===========================================================================
-
-
-def _buscar_tc_bna(
-    cotizaciones: list[Cotizacion],
-    fecha: date | None,
-) -> tuple[Decimal | None, date | None]:
-    """Busca la cotización USD BNA vendedor de la fecha o del último día hábil anterior."""
-    if not fecha or not cotizaciones:
-        return (None, None)
-    anteriores = [c for c in cotizaciones if c.fecha <= fecha]
-    if not anteriores:
-        return (None, None)
-    elegida = max(anteriores, key=lambda c: c.fecha)
-    return (elegida.vendedor, elegida.fecha)
 
 
 def _extraer_tc_observaciones(observaciones: str) -> Decimal | None:
@@ -145,7 +127,7 @@ def _comparar_moneda_extranjera(
     reg: RegistroLibro,
     comp: Comprobante,
     signo: Decimal,
-    cotizaciones: list[Cotizacion],
+    state: CierreMensualState,
     diffs: list[str],
 ) -> Decimal:
     """Valida la conversión a ARS de un comprobante en USD o EUR y devuelve la diferencia total."""
@@ -154,7 +136,7 @@ def _comparar_moneda_extranjera(
     tc_aplicado = comp.tipo_cambio or tc_libro
 
     if comp.moneda == Moneda.USD:
-        tc_bna, fecha_bna = _buscar_tc_bna(cotizaciones, comp.fecha)
+        tc_bna, fecha_bna = state.buscar_tc_bna(comp.fecha)
         if comp.tipo_cambio is not None:
             esperado_ars = (signo * comp.total * comp.tipo_cambio).quantize(Decimal("0.01"))
             if abs(reg.total - esperado_ars) > _TOLERANCIA_CONVERSION_FX:
@@ -192,7 +174,7 @@ def _comparar_moneda_extranjera(
 def _comparar_par(
     reg: RegistroLibro,
     comp: Comprobante,
-    cotizaciones: list[Cotizacion],
+    state: CierreMensualState,
     *,
     diferencias_clave: list[str] | None = None,
 ) -> ItemConciliacionCompra:
@@ -214,7 +196,7 @@ def _comparar_par(
             reg, comp, signo, diffs
         )
     else:
-        dif_total = _comparar_moneda_extranjera(reg, comp, signo, cotizaciones, diffs)
+        dif_total = _comparar_moneda_extranjera(reg, comp, signo, state, diffs)
 
     estado = EstadoConciliacionCompra.CON_DIFERENCIAS if diffs else EstadoConciliacionCompra.OK
     return ItemConciliacionCompra(
@@ -247,10 +229,7 @@ class ConciliacionComprasSkill(BaseSkill):
         uses_llm=True,
         depends_on=["facturas", "libro_compras"],
     )
-
-    @property
-    def _cache_path(self) -> Path:
-        return self.settings.base_dir / ".cache" / "compras_diagnosticos.json"
+    _cache_filename = "compras_diagnosticos.json"
 
     # ------------------------------------------------------------------
     # Sub-etapas del cruce determinista
@@ -316,7 +295,7 @@ class ConciliacionComprasSkill(BaseSkill):
                 libros_pendientes.append(reg)
                 continue
 
-            item = _comparar_par(reg, comp, state.cotizaciones)
+            item = _comparar_par(reg, comp, state)
             # Advertir si factura de otro mes (ej. 28/10) fue incluida en libro de noviembre
             if comp.fecha and (comp.fecha.year != anio_cierre or comp.fecha.month != mes_cierre):
                 item.diferencias_detalle.append(
@@ -371,7 +350,7 @@ class ConciliacionComprasSkill(BaseSkill):
 
             if candidato_clave is not None:
                 comp = comp_disponibles.pop(candidato_clave)
-                item = _comparar_par(reg, comp, state.cotizaciones, diferencias_clave=[motivo_typo])
+                item = _comparar_par(reg, comp, state, diferencias_clave=[motivo_typo])
                 state.conciliacion_compras.append(item)
                 state.hallazgos.append(
                     Hallazgo(
@@ -609,17 +588,9 @@ class ConciliacionComprasSkill(BaseSkill):
                 resumen="Sin discrepancias para diagnosticar.",
             )
 
-        payload_json = json.dumps(casos, ensure_ascii=False, sort_keys=True)
-        cache_key = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()[:16]
-
-        diag_map: dict[str, str] = {}
-        if self._cache_path.exists():
-            try:
-                cached = json.loads(self._cache_path.read_text(encoding="utf-8"))
-                if cache_key in cached:
-                    diag_map = cached[cache_key]
-            except Exception:
-                diag_map = {}
+        cache_key = self._hash_payload(casos)
+        cached = self._cargar_cache()
+        diag_map: dict[str, str] = cached.get(cache_key, {})
 
         origen = "cache"
         if not diag_map and self.llm.enabled:
@@ -631,11 +602,7 @@ class ConciliacionComprasSkill(BaseSkill):
             lote = self.llm.extract_structured(prompt, _LoteDiagnosticosCompra)
             if lote is not None:
                 diag_map = {d.clave: d.diagnostico for d in lote.diagnosticos}
-                self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-                self._cache_path.write_text(
-                    json.dumps({cache_key: diag_map}, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
+                self._guardar_cache({cache_key: diag_map})
 
         aplicados = 0
         for item in state.conciliacion_compras:
