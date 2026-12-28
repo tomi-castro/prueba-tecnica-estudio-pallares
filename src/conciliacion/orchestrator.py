@@ -100,13 +100,8 @@ class OrquestadorCierre:
         """Controla consistencia contable global antes de emitir el Excel final."""
         from collections import defaultdict
         from decimal import Decimal
-        from conciliacion.models import CategoriaMovimientoBanco
 
-        pagos_efectivos = {
-            m.nro_operacion: m
-            for m in state.movimientos_banco
-            if m.categoria == CategoriaMovimientoBanco.PAGO_PROVEEDOR and not m.anulado_por_rechazo
-        }
+        pagos_efectivos = {m.nro_operacion: m for m in state.pagos_efectivos_proveedores}
         if not pagos_efectivos or not state.conciliacion_pagos:
             return
 

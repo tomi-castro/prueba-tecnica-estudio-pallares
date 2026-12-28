@@ -604,11 +604,7 @@ class BancoRetencionesSkill(BaseSkill):
         rechazos_vinculados = self._vincular_devoluciones_rechazo(state)
         self._cargar_retenciones(ret_path, state)
 
-        pagos_prov = sum(
-            1
-            for m in state.movimientos_banco
-            if m.categoria == CategoriaMovimientoBanco.PAGO_PROVEEDOR and not m.anulado_por_rechazo
-        )
+        pagos_prov = len(state.pagos_efectivos_proveedores)
 
         return SkillResult(
             skill_name=self.metadata.name,

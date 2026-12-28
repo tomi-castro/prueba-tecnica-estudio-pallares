@@ -16,7 +16,6 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from conciliacion.models import (
-    CategoriaMovimientoBanco,
     CierreMensualState,
     Cotizacion,
     EstadoConciliacionCompra,
@@ -105,12 +104,7 @@ class ConciliacionPagosSkill(BaseSkill):
 
         # 2. Filtrar egresos bancarios efectivos de pagos a proveedores
         pagos_efectivos = sorted(
-            (
-                m
-                for m in state.movimientos_banco
-                if m.categoria == CategoriaMovimientoBanco.PAGO_PROVEEDOR
-                and not m.anulado_por_rechazo
-            ),
+            state.pagos_efectivos_proveedores,
             key=lambda m: (m.fecha, m.fila_excel),
         )
 

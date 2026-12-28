@@ -185,6 +185,13 @@ class MovimientoBancario(BaseModel):
     anulado_por_rechazo: bool = False
     nro_operacion_vinculada: str = ""
 
+    @property
+    def es_pago_proveedor_efectivo(self) -> bool:
+        return (
+            self.categoria == CategoriaMovimientoBanco.PAGO_PROVEEDOR
+            and not self.anulado_por_rechazo
+        )
+
 
 class Retencion(BaseModel):
     """Retención impositiva practicada a un proveedor (retenciones_practicadas.csv)."""
@@ -308,3 +315,8 @@ class CierreMensualState(BaseModel):
     resumen_ejecutivo: str = ""
     ruta_excel_salida: str = ""
     bitacora: list[EventoOrquestador] = Field(default_factory=list)
+
+    @property
+    def pagos_efectivos_proveedores(self) -> list[MovimientoBancario]:
+        """Movimientos de pago a proveedores no anulados por rechazo."""
+        return [m for m in self.movimientos_banco if m.es_pago_proveedor_efectivo]
