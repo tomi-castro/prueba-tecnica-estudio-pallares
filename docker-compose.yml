@@ -1,0 +1,10 @@
+services:
+  conciliacion:
+    build: .
+    environment:
+      - LLM_PROVIDER=${LLM_PROVIDER:-gemini}
+      - LLM_MODEL=${LLM_MODEL:-gemini-3.5-flash-lite}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      - ./data:/app/data:ro
+      - ./salida:/app/salida
