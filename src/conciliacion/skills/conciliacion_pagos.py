@@ -889,9 +889,11 @@ class ConciliacionPagosSkill(BaseSkill):
                 ):
                     it.estado = EstadoPago.PAGADA
                     it.periodo_pago = "2026-12" if pag_dic > 0 else "2026-11"
-                    it.observaciones.append(
+                    nota_100 = (
                         "Se pagó el importe aritmético correcto (1.062.920,91) y no el Total impreso erróneo (+100,00)."
                     )
+                    if nota_100 not in it.observaciones:
+                        it.observaciones.append(nota_100)
                 else:
                     it.estado = EstadoPago.PAGADA_PARCIAL
                     it.periodo_pago = "2026-11" if pag_nov > 0 and pag_dic == 0 else (
