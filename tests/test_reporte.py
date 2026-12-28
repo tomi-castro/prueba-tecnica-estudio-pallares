@@ -48,3 +48,17 @@ def test_generacion_excel_salida_y_formulas(tmp_path: Path) -> None:
         assert str(ws_cta["J4"].value).startswith("=SUMIFS(")
     finally:
         wb.close()
+
+    # Verificar que los valores cacheados (<v>) quedaron inyectados para visores sin motor de cálculo
+    wb_val = openpyxl.load_workbook(excel_path, data_only=True)
+    try:
+        ws_res_val = wb_val["Resumen Ejecutivo"]
+        assert ws_res_val["F6"].value is not None and ws_res_val["F6"].value > 140_000_000
+        assert ws_res_val["F8"].value is not None and ws_res_val["F8"].value > 140_000_000
+        assert ws_res_val["B12"].value is not None and ws_res_val["B12"].value > 0
+        assert ws_res_val["D22"].value is not None and ws_res_val["D22"].value > 60_000_000
+        assert ws_res_val["F22"].value is not None and ws_res_val["F22"].value > 7_000_000
+        assert wb_val["Pagos y Pendientes"]["M4"].value is not None
+        assert wb_val["Cta Cte por Proveedor"]["J4"].value is not None
+    finally:
+        wb_val.close()

@@ -16,6 +16,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
+from conciliacion.excel_cache import inyectar_cache_formulas
 from conciliacion.models import (
     CategoriaMovimientoBanco,
     CierreMensualState,
@@ -71,7 +72,7 @@ Con base estricta en el JSON de métricas y hallazgos críticos que te entrego:
    • Situación de pagos a proveedores (corte 30/11 vs 31/12, saldo neto vs. deuda bruta y saldos a favor, diferencias de cambio y alertas de tesorería).
    • Acciones inmediatas priorizadas para el contador.
 3. Reglas estrictas de exactitud:
-   - Copiá LITERALMENTE los importes ya formateados del JSON (ej. ARS 146.389.011,45), sin alterar ningún dígito ni redondear.
+   - Copiá LITERALMENTE los importes ya formateados del JSON (ej. ARS 146.389.011,45), sin alterar ningún dígito, redondear ni calcular sumas/restas nuevas por tu cuenta.
    - En compras, respetá que las categorías de `desglose_anomalias_independientes` son mutuamente excluyentes: NO metas duplicados, otro receptor, omitidas ni sin respaldo dentro de `con_diferencias_vs_libro`.
    - En pagos, mencioná los saldos netos (`saldo_neto_30_11_ars` y `saldo_neto_31_12_ars`, que coinciden con la Tabla 3) y aclarando la deuda bruta pendiente y los saldos a favor.
    - No inventes cifras ni agregues datos que no estén en el JSON."""
@@ -222,6 +223,7 @@ class ReporteAuditorSkill(BaseSkill):
         self._escribir_hoja_resumen(ws_resumen, state, ultima_fila_compras, ultima_fila_pagos)
 
         wb.save(output_path)
+        inyectar_cache_formulas(wb, output_path)
         state.ruta_excel_salida = str(output_path)
 
         criticos = sum(1 for h in state.hallazgos if h.severidad == Severidad.CRITICA)
@@ -289,6 +291,18 @@ class ReporteAuditorSkill(BaseSkill):
             Decimal("0.00"),
         )
         dif_fx = sum((it.diferencia_cambio for it in state.conciliacion_pagos), Decimal("0.00"))
+        tot_solo_libro_ars = sum(
+            (
+                it.registro_libro.total
+                for it in state.conciliacion_compras
+                if it.estado == EstadoConciliacionCompra.SOLO_EN_LIBRO and it.registro_libro
+            ),
+            Decimal("0.00"),
+        )
+        tot_pagos_no_id_ars = sum(
+            (m.debito for m in state.pagos_no_identificados),
+            Decimal("0.00"),
+        )
 
         hallazgos_crit = [
             {
@@ -321,6 +335,7 @@ class ReporteAuditorSkill(BaseSkill):
                 "total_ajustado_ars": _fmt_ar(tot_libro + aj_total),
                 "ajuste_iva_credito_fiscal_ars": _fmt_ar(aj_iva),
                 "ajuste_percepciones_ars": _fmt_ar(aj_perc),
+                "total_solo_en_libro_sin_respaldo_ars": _fmt_ar(tot_solo_libro_ars),
             },
             "pagos": {
                 "estados": dict(estados_p),
@@ -331,6 +346,7 @@ class ReporteAuditorSkill(BaseSkill):
                 "saldos_a_favor_31_12_ars": _fmt_ar(saldos_favor_dic_ars),
                 "diferencia_cambio_neta_usd_ars": _fmt_ar(dif_fx),
                 "pagos_no_identificados": len(state.pagos_no_identificados),
+                "total_pagos_no_identificados_ars": _fmt_ar(tot_pagos_no_id_ars),
             },
             "hallazgos_criticos": hallazgos_crit,
         }
@@ -347,6 +363,8 @@ class ReporteAuditorSkill(BaseSkill):
             pend_dic_ars,
             saldos_favor_dic_ars,
             dif_fx,
+            tot_solo_libro_ars,
+            tot_pagos_no_id_ars,
         }
         for h in state.hallazgos:
             if h.monto_impacto is not None:
@@ -626,7 +644,7 @@ class ReporteAuditorSkill(BaseSkill):
 
             # Fórmulas dinámicas por fila para auditabilidad contable
             f_neto = f"=I{row}-J{row}-K{row}-L{row}"
-            f_saldo_nov = "0" if it.origen == "DICIEMBRE" else f"=M{row}-N{row}"
+            f_saldo_nov: str | float = 0.0 if it.origen == "DICIEMBRE" else f"=M{row}-N{row}"
             f_tot_pag = f"=N{row}+P{row}"
             f_saldo_dic = f"=M{row}-Q{row}"
 
