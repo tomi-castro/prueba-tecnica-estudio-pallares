@@ -81,6 +81,7 @@ class LLMClient:
         prompt: str,
         *,
         system_instruction: str | None = None,
+        temperature: float = 0.1,
     ) -> str | None:
         """Genera texto libre (ej. resumen ejecutivo o explicación contable)."""
         if not self.enabled:
@@ -89,7 +90,7 @@ class LLMClient:
         from google.genai import types  # type: ignore[import-not-found]
 
         config = types.GenerateContentConfig(
-            temperature=0.1,
+            temperature=temperature,
             system_instruction=system_instruction,
         )
         response = self._call_with_retry(

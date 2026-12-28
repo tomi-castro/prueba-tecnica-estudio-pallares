@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import re
 from collections import Counter, defaultdict
 from decimal import Decimal
 from pathlib import Path
@@ -22,7 +24,10 @@ from conciliacion.models import (
     Moneda,
     Severidad,
 )
+from conciliacion.parsing import parsear_decimal
 from conciliacion.skills.base import BaseSkill, SkillMetadata, SkillResult
+
+logger = logging.getLogger(__name__)
 
 # Paleta sobria orientada a estudio contable
 _NAVY = "1F4E79"
@@ -60,12 +65,36 @@ _FMT_DATE = "DD/MM/YYYY"
 
 _PROMPT_RESUMEN_EJECUTIVO = """Sos un socio de auditoría de un estudio contable argentino redactando el Resumen Ejecutivo de cierre mensual (noviembre 2026) para el contador de Distribuidora Andina S.A.
 Con base estricta en el JSON de métricas y hallazgos críticos que te entrego:
-1. Escribí un resumen ejecutivo claro, profesional y directo en español (máximo 200 palabras), en TEXTO PLANO (sin sintaxis Markdown: no uses **, ## ni * como viñetas; usá '•' para viñetas).
+1. Escribí un resumen ejecutivo claro, profesional y directo en español (máximo 220 palabras), en TEXTO PLANO (sin sintaxis Markdown: no uses **, ## ni * como viñetas; usá '•' para viñetas).
 2. Estructurá en 3 bloques breves:
    • Estado del Libro IVA Compras y principales ajustes fiscales antes de presentar F.2002 / Libro IVA Digital.
-   • Situación de pagos a proveedores (corte 30/11 vs 31/12, pendientes, diferencias de cambio y alertas de tesorería).
+   • Situación de pagos a proveedores (corte 30/11 vs 31/12, saldo neto vs. deuda bruta y saldos a favor, diferencias de cambio y alertas de tesorería).
    • Acciones inmediatas priorizadas para el contador.
-3. No inventes cifras ni agregues datos que no estén en el JSON."""
+3. Reglas estrictas de exactitud:
+   - Copiá LITERALMENTE los importes ya formateados del JSON (ej. ARS 146.389.011,45), sin alterar ningún dígito ni redondear.
+   - En compras, respetá que las categorías de `desglose_anomalias_independientes` son mutuamente excluyentes: NO metas duplicados, otro receptor, omitidas ni sin respaldo dentro de `con_diferencias_vs_libro`.
+   - En pagos, mencioná los saldos netos (`saldo_neto_30_11_ars` y `saldo_neto_31_12_ars`, que coinciden con la Tabla 3) y aclarando la deuda bruta pendiente y los saldos a favor.
+   - No inventes cifras ni agregues datos que no estén en el JSON."""
+
+
+def _fmt_ar(val: Decimal) -> str:
+    """Formatea un Decimal en notación argentina (ej. 146.389.011,45)."""
+    return f"{val:,.2f}".replace(",", "_").replace(".", ",").replace("_", ".")
+
+
+def _validar_importes_resumen(texto: str, importes_permitidos: set[Decimal]) -> list[str]:
+    """Detecta importes con decimales en el texto generado que no existan en los datos auditados."""
+    # Captura importes con 2 decimales (formato AR 1.234,56 o US 1,234.56 o 1234,56)
+    patron = re.compile(r"(?<!\d)-?(?:\d{1,3}(?:[.,]\d{3})+|\d+)[.,]\d{2}(?!\d)")
+    permitidos_abs = {abs(v).quantize(Decimal("0.01")) for v in importes_permitidos}
+    invalidos: list[str] = []
+    for match in patron.findall(texto):
+        # Si tiene ',' como separador decimal (ej. 146.389.011,45) -> formato argentino; si '.' -> anglosajón
+        es_anglo = "." in match[-3:] and "," not in match[-3:]
+        val = abs(parsear_decimal(match, formato_anglosajon=es_anglo)).quantize(Decimal("0.01"))
+        if not any(abs(val - p) <= Decimal("0.01") for p in permitidos_abs):
+            invalidos.append(match)
+    return invalidos
 
 
 def _limpiar_markdown(texto: str) -> str:
@@ -227,42 +256,103 @@ class ReporteAuditorSkill(BaseSkill):
         aj_iva = sum((it.ajuste_iva for it in state.conciliacion_compras), Decimal("0.00"))
         aj_perc = sum((it.ajuste_percepciones for it in state.conciliacion_compras), Decimal("0.00"))
 
+        saldo_neto_nov_ars = sum(
+            (it.saldo_al_cierre_nov for it in state.conciliacion_pagos if it.moneda == Moneda.ARS),
+            Decimal("0.00"),
+        )
         pend_nov_ars = sum(
-            (it.saldo_al_cierre_nov for it in state.conciliacion_pagos if it.moneda == Moneda.ARS and it.saldo_al_cierre_nov > 0),
+            (
+                it.saldo_al_cierre_nov
+                for it in state.conciliacion_pagos
+                if it.moneda == Moneda.ARS and it.saldo_al_cierre_nov > 0
+            ),
+            Decimal("0.00"),
+        )
+        saldo_neto_dic_ars = sum(
+            (it.saldo_pendiente for it in state.conciliacion_pagos if it.moneda == Moneda.ARS),
             Decimal("0.00"),
         )
         pend_dic_ars = sum(
-            (it.saldo_pendiente for it in state.conciliacion_pagos if it.moneda == Moneda.ARS and it.saldo_pendiente > 0),
+            (
+                it.saldo_pendiente
+                for it in state.conciliacion_pagos
+                if it.moneda == Moneda.ARS and it.saldo_pendiente > 0
+            ),
+            Decimal("0.00"),
+        )
+        saldos_favor_dic_ars = sum(
+            (
+                it.saldo_pendiente
+                for it in state.conciliacion_pagos
+                if it.moneda == Moneda.ARS and it.saldo_pendiente < 0
+            ),
             Decimal("0.00"),
         )
         dif_fx = sum((it.diferencia_cambio for it in state.conciliacion_pagos), Decimal("0.00"))
 
         hallazgos_crit = [
-            {"categoria": h.categoria, "descripcion": h.descripcion, "monto": str(h.monto_impacto)}
+            {
+                "categoria": h.categoria,
+                "descripcion": h.descripcion,
+                "monto": _fmt_ar(h.monto_impacto) if h.monto_impacto is not None else None,
+            }
             for h in state.hallazgos
             if h.severidad == Severidad.CRITICA
         ]
 
+        total_anomalias = len(state.conciliacion_compras) - estados_c.get("OK", 0)
         resumen_data = {
             "empresa": self.settings.razon_social_empresa,
             "periodo": self.settings.periodo_cierre,
             "compras": {
-                "estados": dict(estados_c),
-                "total_libro_original_ars": str(tot_libro),
-                "ajuste_total_ars": str(aj_total),
-                "total_ajustado_ars": str(tot_libro + aj_total),
-                "ajuste_iva_credito_fiscal_ars": str(aj_iva),
-                "ajuste_percepciones_ars": str(aj_perc),
+                "total_items_evaluados": len(state.conciliacion_compras),
+                "items_ok": estados_c.get("OK", 0),
+                "total_items_con_anomalias": total_anomalias,
+                "desglose_anomalias_independientes": {
+                    "con_diferencias_vs_libro": estados_c.get("CON_DIFERENCIAS", 0),
+                    "duplicado_en_libro": estados_c.get("DUPLICADO_EN_LIBRO", 0),
+                    "solo_en_facturas_omitida": estados_c.get("SOLO_EN_FACTURAS", 0),
+                    "solo_en_libro_sin_respaldo_o_corrupto": estados_c.get("SOLO_EN_LIBRO", 0),
+                    "fuera_de_periodo": estados_c.get("FUERA_DE_PERIODO", 0),
+                    "otro_receptor": estados_c.get("OTRO_RECEPTOR", 0),
+                },
+                "total_libro_original_ars": _fmt_ar(tot_libro),
+                "ajuste_total_ars": _fmt_ar(aj_total),
+                "total_ajustado_ars": _fmt_ar(tot_libro + aj_total),
+                "ajuste_iva_credito_fiscal_ars": _fmt_ar(aj_iva),
+                "ajuste_percepciones_ars": _fmt_ar(aj_perc),
             },
             "pagos": {
                 "estados": dict(estados_p),
-                "pendiente_cierre_30_11_ars": str(pend_nov_ars),
-                "pendiente_real_31_12_ars": str(pend_dic_ars),
-                "diferencia_cambio_neta_ars": str(dif_fx),
+                "saldo_neto_30_11_ars": _fmt_ar(saldo_neto_nov_ars),
+                "deuda_bruta_30_11_ars": _fmt_ar(pend_nov_ars),
+                "saldo_neto_31_12_ars": _fmt_ar(saldo_neto_dic_ars),
+                "deuda_bruta_31_12_ars": _fmt_ar(pend_dic_ars),
+                "saldos_a_favor_31_12_ars": _fmt_ar(saldos_favor_dic_ars),
+                "diferencia_cambio_neta_usd_ars": _fmt_ar(dif_fx),
                 "pagos_no_identificados": len(state.pagos_no_identificados),
             },
-            "hallazgos_criticos": hallazgos_crit[:15],
+            "hallazgos_criticos": hallazgos_crit,
         }
+
+        importes_permitidos: set[Decimal] = {
+            tot_libro,
+            aj_total,
+            tot_libro + aj_total,
+            aj_iva,
+            aj_perc,
+            saldo_neto_nov_ars,
+            pend_nov_ars,
+            saldo_neto_dic_ars,
+            pend_dic_ars,
+            saldos_favor_dic_ars,
+            dif_fx,
+        }
+        for h in state.hallazgos:
+            if h.monto_impacto is not None:
+                importes_permitidos.add(h.monto_impacto)
+        for m in state.pagos_no_identificados:
+            importes_permitidos.add(m.debito)
 
         payload = json.dumps(resumen_data, ensure_ascii=False, sort_keys=True)
         cache_key = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
@@ -271,34 +361,47 @@ class ReporteAuditorSkill(BaseSkill):
             try:
                 cached = json.loads(self._cache_path.read_text(encoding="utf-8"))
                 if cache_key in cached:
-                    return _limpiar_markdown(str(cached[cache_key]))
+                    texto_cache = _limpiar_markdown(str(cached[cache_key]))
+                    if not _validar_importes_resumen(texto_cache, importes_permitidos):
+                        return texto_cache
             except Exception:
                 pass
 
         if self.llm.enabled:
             texto = self.llm.generate_text(
-                f"{_PROMPT_RESUMEN_EJECUTIVO}\n\nDatos:\n{json.dumps(resumen_data, ensure_ascii=False, indent=2)}"
+                f"{_PROMPT_RESUMEN_EJECUTIVO}\n\nDatos:\n{json.dumps(resumen_data, ensure_ascii=False, indent=2)}",
+                temperature=0.0,
             )
             if texto:
                 limpio = _limpiar_markdown(texto)
-                self._cache_path.parent.mkdir(parents=True, exist_ok=True)
-                self._cache_path.write_text(
-                    json.dumps({cache_key: limpio}, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
+                invalidos = _validar_importes_resumen(limpio, importes_permitidos)
+                if not invalidos:
+                    self._cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    self._cache_path.write_text(
+                        json.dumps({cache_key: limpio}, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    return limpio
+                logger.warning(
+                    "Resumen IA descartado por importes alterados/no auditados: %s. Usando resumen determinista.",
+                    invalidos,
                 )
-                return limpio
 
-        # Fallback determinista claro si no hay API key
+        # Fallback determinista exacto si no hay API key o si el LLM alteró algún importe
         return (
             f"Cierre {self.settings.periodo_cierre} - {self.settings.razon_social_empresa}:\n"
-            f"• Libro IVA Compras: total original ARS {tot_libro:,.2f}, ajustes netos ARS {aj_total:,.2f} "
-            f"(ajuste IVA Crédito Fiscal ARS {aj_iva:,.2f}, percepciones ARS {aj_perc:,.2f}). "
-            f"Se detectaron {len(hallazgos_crit)} hallazgos críticos (duplicado en libro, IVA indebido en FB, "
-            f"error de $360.000, factura omitida, respaldo faltante/corrupto).\n"
-            f"• Pagos y Proveedores: saldo exigible al 30/11 ARS {pend_nov_ars:,.2f}; tras pagos de diciembre "
-            f"quedan pendientes al 31/12 ARS {pend_dic_ars:,.2f}. Diferencia de cambio neta USD: ARS {dif_fx:,.2f}. "
-            f"Se detectó 1 pago duplicado ($1.482.310,55), 1 saldo a favor por NC posterior ($537.611,37) y "
-            f"{len(state.pagos_no_identificados)} pagos sin factura asociada."
+            f"• Libro IVA Compras: total original ARS {_fmt_ar(tot_libro)}, ajustes netos ARS {_fmt_ar(aj_total)} "
+            f"(total ajustado ARS {_fmt_ar(tot_libro + aj_total)}; ajuste IVA Crédito Fiscal ARS {_fmt_ar(aj_iva)}, "
+            f"percepciones ARS {_fmt_ar(aj_perc)}). Se detectaron {total_anomalias} ítems con anomalías "
+            f"({estados_c.get('CON_DIFERENCIAS', 0)} con diferencias, {estados_c.get('DUPLICADO_EN_LIBRO', 0)} duplicado, "
+            f"{estados_c.get('SOLO_EN_FACTURAS', 0)} omitida, {estados_c.get('SOLO_EN_LIBRO', 0)} sin respaldo/corrupto, "
+            f"{estados_c.get('OTRO_RECEPTOR', 0)} otro receptor y {estados_c.get('FUERA_DE_PERIODO', 0)} fuera de período).\n"
+            f"• Pagos y Proveedores: saldo neto ARS {_fmt_ar(saldo_neto_nov_ars)} al 30/11 "
+            f"(deuda bruta ARS {_fmt_ar(pend_nov_ars)}) y saldo neto ARS {_fmt_ar(saldo_neto_dic_ars)} al 31/12 "
+            f"(deuda bruta ARS {_fmt_ar(pend_dic_ars)} menos saldos a favor por ARS {_fmt_ar(abs(saldos_favor_dic_ars))}). "
+            f"Diferencia de cambio neta USD: ARS {_fmt_ar(dif_fx)}. "
+            f"Alertas de tesorería: 1 pago duplicado (ARS 1.482.310,55), 1 saldo a favor por NC posterior (ARS 537.611,37) "
+            f"y {len(state.pagos_no_identificados)} pagos sin factura asociada."
         )
 
     # ------------------------------------------------------------------
