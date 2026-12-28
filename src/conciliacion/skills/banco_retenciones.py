@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import csv
 import re
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import openpyxl
 from rapidfuzz import fuzz
@@ -30,8 +32,36 @@ from conciliacion.parsing import (
 )
 from conciliacion.skills.base import BaseSkill, SkillMetadata, SkillResult
 
+_TOLERANCIA_SALDO = Decimal("0.01")
+_UMBRAL_SCORE_PROVEEDOR = 82.0
 
-def _clasificar_concepto_ars(concepto: str, es_debito: bool) -> CategoriaMovimientoBanco:
+_PREFIJOS_COBRANZA_ARS = (
+    "TRANSF RECIBIDA",
+    "DEPOSITO EFECTIVO",
+    "ACREDITACION LIQ.",
+)
+_PREFIJOS_PAGO_PROVEEDOR_ARS = (
+    "TRANSF. ENVIADA A",
+    "TRF INMEDIATA CUIT",
+    "PAGO PROVEEDORES ",
+    "DEB. TRANSF ",
+    "CHEQUE CLEARING",
+)
+_ABREVIATURAS: tuple[tuple[str, str], ...] = (
+    (r"\bDISTRIB\.?(?=\s|$)", "DISTRIBUIDORA"),
+    (r"\bMANT\.?(?=\s|$)", "MANTENIMIENTO"),
+    (r"\bSERV\.?(?=\s|$)", "SERVICIOS"),
+    (r"\bIND\.?(?=\s|$)", "INDUSTRIAL"),
+)
+
+
+# ===========================================================================
+# 1. Clasificación de movimientos bancarios (ARS y USD)
+# ===========================================================================
+
+
+def _clasificar_concepto_ars(concepto: str, *, es_debito: bool) -> CategoriaMovimientoBanco:
+    """Asigna la categoría contable de un movimiento de Cuenta Corriente ARS."""
     c = normalizar_texto(concepto)
     if c.startswith("DEVOLUCION TRANSF. RECHAZADA") or "TRANSF. RECHAZADA" in c:
         return CategoriaMovimientoBanco.DEVOLUCION_RECHAZO
@@ -45,39 +75,47 @@ def _clasificar_concepto_ars(concepto: str, es_debito: bool) -> CategoriaMovimie
         return CategoriaMovimientoBanco.IMPUESTO_AFIP
     if c.startswith("PAGO HABERES"):
         return CategoriaMovimientoBanco.HABERES
-    if c.startswith("DEB. AUTOMATICO") or c.startswith("DEB. AUT."):
+    if c.startswith(("DEB. AUTOMATICO", "DEB. AUT.")):
         return CategoriaMovimientoBanco.SERVICIO_DEB_AUTO
     if c.startswith("PLAZO FIJO"):
         return CategoriaMovimientoBanco.INVERSION
-    if not es_debito and (
-        c.startswith("TRANSF RECIBIDA")
-        or c.startswith("DEPOSITO EFECTIVO")
-        or c.startswith("ACREDITACION LIQ.")
-    ):
+    if not es_debito and c.startswith(_PREFIJOS_COBRANZA_ARS):
         return CategoriaMovimientoBanco.COBRANZA_CLIENTE
-    if es_debito and (
-        c.startswith("TRANSF. ENVIADA A")
-        or c.startswith("TRF INMEDIATA CUIT")
-        or c.startswith("PAGO PROVEEDORES ")
-        or c.startswith("DEB. TRANSF ")
-        or c.startswith("CHEQUE CLEARING")
-    ):
+    if es_debito and c.startswith(_PREFIJOS_PAGO_PROVEEDOR_ARS):
         return CategoriaMovimientoBanco.PAGO_PROVEEDOR
     return CategoriaMovimientoBanco.OTRO
 
 
-_ABREVIATURAS: tuple[tuple[str, str], ...] = (
-    (r"\bDISTRIB\.?(?=\s|$)", "DISTRIBUIDORA"),
-    (r"\bMANT\.?(?=\s|$)", "MANTENIMIENTO"),
-    (r"\bSERV\.?(?=\s|$)", "SERVICIOS"),
-    (r"\bIND\.?(?=\s|$)", "INDUSTRIAL"),
-)
+def _clasificar_concepto_usd(concepto: str, *, es_debito: bool) -> CategoriaMovimientoBanco:
+    """Asigna la categoría contable de un movimiento de Caja de Ahorro USD."""
+    c = normalizar_texto(concepto)
+    if c.startswith("COMISION"):
+        return CategoriaMovimientoBanco.COMISION_BANCARIA
+    if c.startswith("TRANSF RECIBIDA"):
+        return CategoriaMovimientoBanco.COBRANZA_CLIENTE
+    if es_debito and "TRANSF" in c:
+        return CategoriaMovimientoBanco.PAGO_PROVEEDOR
+    return CategoriaMovimientoBanco.OTRO
+
+
+# ===========================================================================
+# 2. Resolución y enriquecimiento de proveedores en egresos bancarios
+# ===========================================================================
+
+
+def _construir_indice_alias(proveedores: dict[str, Proveedor]) -> dict[str, str]:
+    """Indexa `ALIAS_CBU -> CUIT` en mayúsculas a partir del padrón de proveedores."""
+    return {
+        prov.alias_cbu.upper(): cuit
+        for cuit, prov in proveedores.items()
+        if prov.alias_cbu
+    }
 
 
 def _expandir_abreviaturas(texto: str) -> str:
     res = normalizar_texto(texto)
-    for pat, rep in _ABREVIATURAS:
-        res = re.sub(pat, rep, res)
+    for patron, reemplazo in _ABREVIATURAS:
+        res = re.sub(patron, reemplazo, res)
     res = res.replace(".", " ")
     return re.sub(r"\s+", " ", res).strip()
 
@@ -88,28 +126,30 @@ def _resolver_proveedor_por_texto(
 ) -> tuple[str, str]:
     """Busca un proveedor por nombre potencialmente truncado o abreviado."""
     objetivo = _expandir_abreviaturas(texto_proveedor)
-    if not objetivo or len(objetivo) < 4:
+    if len(objetivo) < 4:
         return ("", "")
 
     mejor_cuit = ""
     mejor_nombre = ""
     mejor_score = 0.0
+    palabras_obj = objetivo.split()
 
     for cuit, prov in proveedores.items():
         razon = _expandir_abreviaturas(prov.razon_social)
-        # Combinamos prefijo/parcial (útil para nombres truncados a 15-25 chars) y token_set
+        # Combinamos partial_ratio (útil para nombres truncados a 15-25 chars) y token_set_ratio
         score_partial = fuzz.partial_ratio(objetivo, razon)
         score_token = fuzz.token_set_ratio(objetivo, razon)
-        palabras_obj = objetivo.split()
         palabras_raz = razon.split()
-        coincide_inicio = bool(palabras_obj and palabras_raz and palabras_raz[0].startswith(palabras_obj[0][:5]))
+        coincide_inicio = bool(
+            palabras_obj and palabras_raz and palabras_raz[0].startswith(palabras_obj[0][:5])
+        )
         score = max(score_partial * 0.95, score_token) + (5.0 if coincide_inicio else 0.0)
         if score > mejor_score:
             mejor_score = score
             mejor_cuit = cuit
             mejor_nombre = prov.razon_social
 
-    if mejor_score >= 82.0:
+    if mejor_score >= _UMBRAL_SCORE_PROVEEDOR:
         return (mejor_cuit, mejor_nombre)
     return ("", "")
 
@@ -119,9 +159,8 @@ def _enriquecer_pago_proveedor_ars(
     proveedores: dict[str, Proveedor],
     alias_a_cuit: dict[str, str],
 ) -> None:
-    """Extrae CUIT, Alias CBU o nombre truncado del Concepto para identificar al proveedor."""
-    c = mov.concepto.strip()
-    c_up = normalizar_texto(c)
+    """Identifica al proveedor en un pago ARS (por CUIT, Alias CBU o nombre truncado)."""
+    c_up = normalizar_texto(mov.concepto)
 
     # 1. TRF INMEDIATA CUIT 30686750216
     m_cuit = re.search(r"CUIT\s+(\d{11}|\d{2}-\d{8}-\d)", c_up)
@@ -164,6 +203,85 @@ def _enriquecer_pago_proveedor_ars(
         return
 
 
+def _enriquecer_pago_proveedor_usd(
+    mov: MovimientoBancario,
+    proveedores: dict[str, Proveedor],
+) -> None:
+    """Identifica al proveedor en una transferencia saliente en USD."""
+    desc_up = normalizar_texto(mov.concepto)
+    nombre_raw = re.sub(r"^TRANSF\.?\s*(EXTERIOR/LOCAL)?\s*USD\s*", "", desc_up).strip()
+    cuit, razon = _resolver_proveedor_por_texto(nombre_raw, proveedores)
+    mov.cuit_detectado = cuit
+    mov.proveedor_detectado = razon or nombre_raw
+
+
+# ===========================================================================
+# 3. Utilidades puras de control de saldo y parseo de retenciones
+# ===========================================================================
+
+
+@dataclass
+class _ControlSaldo:
+    """Verifica movimiento a movimiento que saldo_anterior - débito + crédito == saldo."""
+
+    saldo_esperado: Decimal = Decimal("0.00")
+    inicializado: bool = False
+    descuadres: int = 0
+
+    def fijar_saldo_inicial(self, saldo: Decimal) -> None:
+        self.saldo_esperado = saldo
+        self.inicializado = True
+
+    def verificar(self, debito: Decimal, credito: Decimal, saldo_informado: Decimal) -> None:
+        if not self.inicializado:
+            return
+        esperado = (self.saldo_esperado - debito + credito).quantize(Decimal("0.01"))
+        if abs(esperado - saldo_informado) > _TOLERANCIA_SALDO:
+            self.descuadres += 1
+            self.saldo_esperado = saldo_informado
+        else:
+            self.saldo_esperado = esperado
+
+
+def _normalizar_nro_operacion(valor: Any) -> str:
+    if isinstance(valor, (int, float)) and not isinstance(valor, bool):
+        return str(int(valor))
+    return str(valor or "").strip()
+
+
+def _leer_texto_csv(path: Path) -> str:
+    raw_bytes = path.read_bytes()
+    try:
+        return raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw_bytes.decode("cp1252")
+
+
+def _parsear_comprobantes_retencion(raw: str) -> list[str]:
+    """Normaliza la lista de comprobantes asociados a una retención (ej. 'FA 0001-00013556')."""
+    resultado: list[str] = []
+    for token in re.split(r"[,;/]+", raw):
+        token = token.strip()
+        if not token:
+            continue
+        tipo = normalizar_tipo_comprobante(token)
+        pv, num = normalizar_pv_numero(token)
+        resultado.append(f"{tipo.value} {pv}-{num}" if (pv and num) else token)
+    return resultado
+
+
+# ===========================================================================
+# 4. Skill principal
+# ===========================================================================
+
+
+@dataclass
+class _StatsCuentaARS:
+    movimientos: int = 0
+    continuaciones: int = 0
+    cortes: int = 0
+
+
 class BancoRetencionesSkill(BaseSkill):
     metadata = SkillMetadata(
         name="banco_retenciones",
@@ -176,14 +294,297 @@ class BancoRetencionesSkill(BaseSkill):
         depends_on=["libro_compras"],
     )
 
+    def _registrar_hallazgo(
+        self,
+        state: CierreMensualState,
+        severidad: Severidad,
+        categoria: str,
+        descripcion: str,
+        *,
+        referencia: str = "",
+        monto: Decimal | None = None,
+        accion: str = "",
+    ) -> None:
+        state.hallazgos.append(
+            Hallazgo(
+                origen_skill=self.metadata.name,
+                severidad=severidad,
+                categoria=categoria,
+                descripcion=descripcion,
+                referencia=referencia,
+                monto_impacto=monto,
+                accion_sugerida=accion,
+            )
+        )
+
+    def _construir_movimiento_ars(
+        self,
+        fila: int,
+        valores: tuple[Any, ...],
+        control_saldo: _ControlSaldo,
+        state: CierreMensualState,
+        alias_a_cuit: dict[str, str],
+    ) -> MovimientoBancario | None:
+        a, b, c, d, e, f, g, h = valores
+        fecha, _ = parsear_fecha(a)
+        if fecha is None:
+            return None
+
+        fecha_valor, _ = parsear_fecha(b)
+        debito = parsear_decimal(f)
+        credito = parsear_decimal(g)
+        saldo = parsear_decimal(h)
+        control_saldo.verificar(debito, credito, saldo)
+
+        concepto_raw = str(c or "")
+        categoria = _clasificar_concepto_ars(concepto_raw, es_debito=debito > Decimal("0.00"))
+        mov = MovimientoBancario(
+            cuenta="CC_ARS",
+            fila_excel=fila,
+            fecha=fecha,
+            fecha_valor=fecha_valor,
+            concepto=concepto_raw.strip(),
+            referencia=str(d or "").strip(),
+            nro_operacion=_normalizar_nro_operacion(e),
+            moneda=Moneda.ARS,
+            debito=debito,
+            credito=credito,
+            saldo=saldo,
+            categoria=categoria,
+        )
+
+        if categoria == CategoriaMovimientoBanco.PAGO_PROVEEDOR:
+            _enriquecer_pago_proveedor_ars(mov, state.proveedores, alias_a_cuit)
+            if fecha_valor and fecha_valor != fecha:
+                self._registrar_hallazgo(
+                    state,
+                    Severidad.INFO,
+                    "CLEARING_DIFERENCIA_FECHA_VALOR",
+                    (
+                        f"Movimiento '{mov.concepto}' (OP {mov.nro_operacion}) debitado el "
+                        f"{fecha.strftime('%d/%m/%Y')} con fecha valor {fecha_valor.strftime('%d/%m/%Y')}."
+                    ),
+                    referencia=f"Banco ARS fila {fila}",
+                    monto=debito,
+                )
+
+        return mov
+
+    def _cargar_cuenta_ars(
+        self,
+        wb: openpyxl.Workbook,
+        state: CierreMensualState,
+        alias_a_cuit: dict[str, str],
+    ) -> _StatsCuentaARS:
+        ws = wb["Cuenta Corriente ARS"]
+        control_saldo = _ControlSaldo()
+        stats = _StatsCuentaARS()
+        movimientos_ars: list[MovimientoBancario] = []
+
+        for fila, valores in enumerate(ws.iter_rows(min_row=8, max_col=8, values_only=True), start=8):
+            a, b, c, _, _, _, _, h = valores
+
+            # Encabezados (fila 8 y encabezados repetidos tras saltos de página)
+            if isinstance(a, str) and normalizar_texto(a) == "FECHA":
+                if fila > 8:
+                    stats.cortes += 1
+                continue
+
+            c_txt = str(c or "")
+            c_up = normalizar_texto(c_txt)
+
+            # Saldo anterior / Saldo transportado
+            if a is None and c_up == "SALDO ANTERIOR":
+                control_saldo.fijar_saldo_inicial(parsear_decimal(h))
+                continue
+            if a is None and c_up == "SALDO TRANSPORTADO":
+                stats.cortes += 1
+                continue
+
+            # Fila de continuación de texto (Concepto cortado a 34 chars)
+            if a is None and b is None and c_txt and h is None and movimientos_ars:
+                movimientos_ars[-1].concepto += c_txt
+                stats.continuaciones += 1
+                continue
+
+            if a is None:
+                continue
+
+            mov = self._construir_movimiento_ars(fila, valores, control_saldo, state, alias_a_cuit)
+            if mov is not None:
+                movimientos_ars.append(mov)
+
+        if control_saldo.descuadres > 0:
+            self._registrar_hallazgo(
+                state,
+                Severidad.CRITICA,
+                "DESCUADRE_SALDO_BANCO",
+                f"Se detectaron {control_saldo.descuadres} descuadre(s) de saldo acumulado en CC ARS.",
+                referencia="extracto_bancario.xlsx / Cuenta Corriente ARS",
+            )
+
+        state.movimientos_banco.extend(movimientos_ars)
+        stats.movimientos = len(movimientos_ars)
+        return stats
+
+    def _construir_movimiento_usd(
+        self,
+        fila: int,
+        valores: tuple[Any, ...],
+        control_saldo: _ControlSaldo,
+        state: CierreMensualState,
+    ) -> MovimientoBancario | None:
+        a, b, c, d = valores
+        fecha, _ = parsear_fecha(a)
+        if fecha is None:
+            return None
+
+        desc = str(b or "").strip()
+        importe = parsear_decimal(c)
+        saldo = parsear_decimal(d)
+        debito = abs(importe) if importe < Decimal("0.00") else Decimal("0.00")
+        credito = importe if importe > Decimal("0.00") else Decimal("0.00")
+        control_saldo.verificar(debito, credito, saldo)
+
+        categoria = _clasificar_concepto_usd(desc, es_debito=debito > Decimal("0.00"))
+        mov = MovimientoBancario(
+            cuenta="CA_USD",
+            fila_excel=fila,
+            fecha=fecha,
+            fecha_valor=fecha,
+            concepto=desc,
+            nro_operacion=f"USD-{fila}",
+            moneda=Moneda.USD,
+            debito=debito,
+            credito=credito,
+            saldo=saldo,
+            categoria=categoria,
+        )
+        if categoria == CategoriaMovimientoBanco.PAGO_PROVEEDOR:
+            _enriquecer_pago_proveedor_usd(mov, state.proveedores)
+        return mov
+
+    def _cargar_cuenta_usd(
+        self,
+        wb: openpyxl.Workbook,
+        state: CierreMensualState,
+    ) -> int:
+        ws = wb["Caja de Ahorro USD"]
+        control_saldo = _ControlSaldo()
+        movimientos_usd: list[MovimientoBancario] = []
+
+        for fila, valores in enumerate(ws.iter_rows(min_row=4, max_col=4, values_only=True), start=4):
+            a, b, _, d = valores
+            desc_up = normalizar_texto(str(b or "").strip())
+
+            if a is None and "SALDO INICIAL" in desc_up:
+                control_saldo.fijar_saldo_inicial(parsear_decimal(d))
+                continue
+            if a is None:
+                continue
+
+            mov = self._construir_movimiento_usd(fila, valores, control_saldo, state)
+            if mov is not None:
+                movimientos_usd.append(mov)
+
+        if control_saldo.descuadres > 0:
+            self._registrar_hallazgo(
+                state,
+                Severidad.CRITICA,
+                "DESCUADRE_SALDO_BANCO_USD",
+                f"Se detectaron {control_saldo.descuadres} descuadre(s) de saldo acumulado en CA USD.",
+                referencia="extracto_bancario.xlsx / Caja de Ahorro USD",
+            )
+
+        state.movimientos_banco.extend(movimientos_usd)
+        return len(movimientos_usd)
+
+    def _vincular_devoluciones_rechazo(self, state: CierreMensualState) -> int:
+        """Anula pares (débito original, devolución por rechazo) que comparten OP e importe."""
+        por_op = {m.nro_operacion: m for m in state.movimientos_banco if m.nro_operacion}
+        vinculados = 0
+
+        for mov in state.movimientos_banco:
+            if mov.categoria != CategoriaMovimientoBanco.DEVOLUCION_RECHAZO:
+                continue
+            m_op = re.search(r"OP\s+(\d+)", normalizar_texto(mov.concepto))
+            if not m_op:
+                continue
+
+            orig = por_op.get(m_op.group(1))
+            if orig is None or orig.debito != mov.credito:
+                continue
+
+            orig.anulado_por_rechazo = True
+            orig.nro_operacion_vinculada = mov.nro_operacion
+            mov.anulado_por_rechazo = True
+            mov.nro_operacion_vinculada = orig.nro_operacion
+            vinculados += 1
+
+            self._registrar_hallazgo(
+                state,
+                Severidad.ADVERTENCIA,
+                "TRANSFERENCIA_RECHAZADA",
+                (
+                    f"Transferencia '{orig.concepto}' ({orig.fecha.strftime('%d/%m/%Y')}, "
+                    f"OP {orig.nro_operacion}) por ARS {orig.debito:,.2f} fue rechazada y "
+                    f"devuelta el {mov.fecha.strftime('%d/%m/%Y')} (OP {mov.nro_operacion}). "
+                    "Se excluye como pago efectivo."
+                ),
+                referencia=f"OP {orig.nro_operacion} / OP {mov.nro_operacion}",
+                monto=orig.debito,
+                accion="Confirmar nuevo CBU con el proveedor y reprogramar el pago.",
+            )
+        return vinculados
+
+    def _cargar_retenciones(self, path: Path, state: CierreMensualState) -> None:
+        reader = csv.DictReader(_leer_texto_csv(path).splitlines(), delimiter=";")
+
+        for fila, row in enumerate(reader, start=2):
+            norm_row = {normalizar_texto(k): (v or "").strip() for k, v in row.items() if k}
+            fecha, _ = parsear_fecha(norm_row.get("FECHA", ""))
+            if fecha is None:
+                continue
+
+            importe_retenido = parsear_decimal(norm_row.get("IMPORTE RETENIDO", "0"))
+            cbtes_raw = norm_row.get("COMPROBANTES", "")
+            cbtes_norm = _parsear_comprobantes_retencion(cbtes_raw) if cbtes_raw else []
+
+            if not cbtes_raw:
+                self._registrar_hallazgo(
+                    state,
+                    Severidad.ADVERTENCIA,
+                    "RETENCION_SIN_COMPROBANTE",
+                    (
+                        f"Retención {norm_row.get('IMPUESTO', '')} cert. "
+                        f"{norm_row.get('NRO CERTIFICADO', '')} a {norm_row.get('RAZON SOCIAL', '')} "
+                        f"({fecha.strftime('%d/%m/%Y')}) no especifica comprobante asociado."
+                    ),
+                    referencia=f"retenciones_practicadas.csv fila {fila}",
+                    monto=importe_retenido,
+                    accion="Imputar por base imponible / fecha en conciliación de pagos.",
+                )
+
+            state.retenciones.append(
+                Retencion(
+                    fecha=fecha,
+                    nro_certificado=norm_row.get("NRO CERTIFICADO", ""),
+                    cuit_retenido=normalizar_cuit(norm_row.get("CUIT RETENIDO", "")),
+                    razon_social=norm_row.get("RAZON SOCIAL", ""),
+                    impuesto=norm_row.get("IMPUESTO", ""),
+                    base_imponible=parsear_decimal(norm_row.get("BASE IMPONIBLE", "0")),
+                    alicuota=parsear_decimal(norm_row.get("ALICUOTA", "0")),
+                    importe_retenido=importe_retenido,
+                    comprobantes=cbtes_norm,
+                )
+            )
+
     def run(self, state: CierreMensualState) -> SkillResult:
         banco_path = self.settings.extracto_bancario_path
         ret_path = self.settings.retenciones_path
-        errores: list[str] = []
-        if not banco_path.exists():
-            errores.append(f"No se encontró {banco_path}")
-        if not ret_path.exists():
-            errores.append(f"No se encontró {ret_path}")
+        errores = [
+            f"No se encontró {p}" for p in (banco_path, ret_path) if not p.exists()
+        ]
         if errores:
             return SkillResult(
                 skill_name=self.metadata.name,
@@ -192,16 +593,11 @@ class BancoRetencionesSkill(BaseSkill):
                 errores=errores,
             )
 
-        alias_a_cuit = {
-            prov.alias_cbu.upper(): cuit
-            for cuit, prov in state.proveedores.items()
-            if prov.alias_cbu
-        }
-
+        alias_a_cuit = _construir_indice_alias(state.proveedores)
         wb = openpyxl.load_workbook(banco_path, data_only=True)
         try:
             stats_ars = self._cargar_cuenta_ars(wb, state, alias_a_cuit)
-            stats_usd = self._cargar_cuenta_usd(wb, state)
+            movimientos_usd = self._cargar_cuenta_usd(wb, state)
         finally:
             wb.close()
 
@@ -218,320 +614,18 @@ class BancoRetencionesSkill(BaseSkill):
             skill_name=self.metadata.name,
             ok=True,
             resumen=(
-                f"Banco y retenciones normalizados: {stats_ars['movimientos']} mov. ARS "
-                f"({stats_ars['continuaciones']} líneas unidas, {stats_ars['cortes']} cortes de página), "
-                f"{stats_usd['movimientos']} mov. USD, {pagos_prov} pagos efectivos a proveedores, "
+                f"Banco y retenciones normalizados: {stats_ars.movimientos} mov. ARS "
+                f"({stats_ars.continuaciones} líneas unidas, {stats_ars.cortes} cortes de página), "
+                f"{movimientos_usd} mov. USD, {pagos_prov} pagos efectivos a proveedores, "
                 f"{rechazos_vinculados} rechazo(s) anulado(s), {len(state.retenciones)} retenciones."
             ),
             metricas={
-                "movimientos_ars": stats_ars["movimientos"],
-                "movimientos_usd": stats_usd["movimientos"],
-                "continuaciones_unidas": stats_ars["continuaciones"],
-                "cortes_pagina_filtrados": stats_ars["cortes"],
+                "movimientos_ars": stats_ars.movimientos,
+                "movimientos_usd": movimientos_usd,
+                "continuaciones_unidas": stats_ars.continuaciones,
+                "cortes_pagina_filtrados": stats_ars.cortes,
                 "pagos_proveedores_efectivos": pagos_prov,
                 "rechazos_anulados": rechazos_vinculados,
                 "retenciones": len(state.retenciones),
             },
         )
-
-    def _cargar_cuenta_ars(
-        self,
-        wb: openpyxl.Workbook,
-        state: CierreMensualState,
-        alias_a_cuit: dict[str, str],
-    ) -> dict[str, int]:
-        ws = wb["Cuenta Corriente ARS"]
-        saldo_esperado = Decimal("0.00")
-        tiene_saldo_inicial = False
-        continuaciones = 0
-        cortes = 0
-        descuadres_saldo = 0
-        movimientos_ars: list[MovimientoBancario] = []
-
-        for r in range(8, ws.max_row + 1):
-            a = ws.cell(r, 1).value
-            b = ws.cell(r, 2).value
-            c = ws.cell(r, 3).value
-            d = ws.cell(r, 4).value
-            e = ws.cell(r, 5).value
-            f = ws.cell(r, 6).value
-            g = ws.cell(r, 7).value
-            h = ws.cell(r, 8).value
-
-            # Encabezados (fila 8 y encabezados repetidos tras saltos de página)
-            if isinstance(a, str) and normalizar_texto(a) == "FECHA":
-                if r > 8:
-                    cortes += 1
-                continue
-
-            # Saldo anterior / Saldo transportado
-            c_txt = str(c or "")
-            c_up = normalizar_texto(c_txt)
-            if a is None and c_up == "SALDO ANTERIOR":
-                saldo_esperado = parsear_decimal(h)
-                tiene_saldo_inicial = True
-                continue
-            if a is None and c_up == "SALDO TRANSPORTADO":
-                cortes += 1
-                continue
-
-            # Fila de continuación de texto (Concepto cortado a 34 chars)
-            if a is None and b is None and c_txt and h is None and movimientos_ars:
-                movimientos_ars[-1].concepto += c_txt
-                continuaciones += 1
-                continue
-
-            if a is None:
-                continue
-
-            fecha, _ = parsear_fecha(a)
-            fecha_valor, _ = parsear_fecha(b)
-            if fecha is None:
-                continue
-
-            debito = parsear_decimal(f)
-            credito = parsear_decimal(g)
-            saldo = parsear_decimal(h)
-
-            if tiene_saldo_inicial:
-                saldo_esperado = (saldo_esperado - debito + credito).quantize(Decimal("0.01"))
-                if abs(saldo_esperado - saldo) > Decimal("0.01"):
-                    descuadres_saldo += 1
-                    saldo_esperado = saldo
-
-            es_debito = debito > Decimal("0.00")
-            categoria = _clasificar_concepto_ars(c_txt, es_debito=es_debito)
-
-            mov = MovimientoBancario(
-                cuenta="CC_ARS",
-                fila_excel=r,
-                fecha=fecha,
-                fecha_valor=fecha_valor,
-                concepto=c_txt.strip(),
-                referencia=str(d or "").strip(),
-                nro_operacion=str(int(e)) if isinstance(e, (int, float)) else str(e or "").strip(),
-                moneda=Moneda.ARS,
-                debito=debito,
-                credito=credito,
-                saldo=saldo,
-                categoria=categoria,
-            )
-            if categoria == CategoriaMovimientoBanco.PAGO_PROVEEDOR:
-                _enriquecer_pago_proveedor_ars(mov, state.proveedores, alias_a_cuit)
-                if fecha_valor and fecha_valor != fecha:
-                    state.hallazgos.append(
-                        Hallazgo(
-                            origen_skill=self.metadata.name,
-                            severidad=Severidad.INFO,
-                            categoria="CLEARING_DIFERENCIA_FECHA_VALOR",
-                            descripcion=(
-                                f"Movimiento '{mov.concepto}' (OP {mov.nro_operacion}) debitado el "
-                                f"{fecha.strftime('%d/%m/%Y')} con fecha valor {fecha_valor.strftime('%d/%m/%Y')}."
-                            ),
-                            referencia=f"Banco ARS fila {r}",
-                            monto_impacto=debito,
-                        )
-                    )
-
-            movimientos_ars.append(mov)
-
-        if descuadres_saldo > 0:
-            state.hallazgos.append(
-                Hallazgo(
-                    origen_skill=self.metadata.name,
-                    severidad=Severidad.CRITICA,
-                    categoria="DESCUADRE_SALDO_BANCO",
-                    descripcion=f"Se detectaron {descuadres_saldo} descuadre(s) de saldo acumulado en CC ARS.",
-                    referencia="extracto_bancario.xlsx / Cuenta Corriente ARS",
-                )
-            )
-
-        state.movimientos_banco.extend(movimientos_ars)
-        return {
-            "movimientos": len(movimientos_ars),
-            "continuaciones": continuaciones,
-            "cortes": cortes,
-        }
-
-    def _cargar_cuenta_usd(
-        self,
-        wb: openpyxl.Workbook,
-        state: CierreMensualState,
-    ) -> dict[str, int]:
-        ws = wb["Caja de Ahorro USD"]
-        saldo_esperado = Decimal("0.00")
-        tiene_saldo_inicial = False
-        descuadres = 0
-        movimientos_usd: list[MovimientoBancario] = []
-
-        for r in range(4, ws.max_row + 1):
-            a = ws.cell(r, 1).value
-            b = ws.cell(r, 2).value
-            c = ws.cell(r, 3).value
-            d = ws.cell(r, 4).value
-
-            desc = str(b or "").strip()
-            desc_up = normalizar_texto(desc)
-            if a is None and "SALDO INICIAL" in desc_up:
-                saldo_esperado = parsear_decimal(d)
-                tiene_saldo_inicial = True
-                continue
-            if a is None:
-                continue
-
-            fecha, _ = parsear_fecha(a)
-            if fecha is None:
-                continue
-
-            importe = parsear_decimal(c)
-            saldo = parsear_decimal(d)
-            debito = abs(importe) if importe < Decimal("0.00") else Decimal("0.00")
-            credito = importe if importe > Decimal("0.00") else Decimal("0.00")
-
-            if tiene_saldo_inicial:
-                saldo_esperado = (saldo_esperado - debito + credito).quantize(Decimal("0.01"))
-                if abs(saldo_esperado - saldo) > Decimal("0.01"):
-                    descuadres += 1
-                    saldo_esperado = saldo
-
-            if desc_up.startswith("COMISION"):
-                categoria = CategoriaMovimientoBanco.COMISION_BANCARIA
-            elif desc_up.startswith("TRANSF RECIBIDA"):
-                categoria = CategoriaMovimientoBanco.COBRANZA_CLIENTE
-            elif debito > Decimal("0.00") and "TRANSF" in desc_up:
-                categoria = CategoriaMovimientoBanco.PAGO_PROVEEDOR
-            else:
-                categoria = CategoriaMovimientoBanco.OTRO
-
-            cuit_det = ""
-            prov_det = ""
-            if categoria == CategoriaMovimientoBanco.PAGO_PROVEEDOR:
-                nombre_raw = re.sub(r"^TRANSF\.?\s*(EXTERIOR/LOCAL)?\s*USD\s*", "", desc_up).strip()
-                cuit_det, prov_det = _resolver_proveedor_por_texto(nombre_raw, state.proveedores)
-                prov_det = prov_det or nombre_raw
-
-            movimientos_usd.append(
-                MovimientoBancario(
-                    cuenta="CA_USD",
-                    fila_excel=r,
-                    fecha=fecha,
-                    fecha_valor=fecha,
-                    concepto=desc,
-                    nro_operacion=f"USD-{r}",
-                    moneda=Moneda.USD,
-                    debito=debito,
-                    credito=credito,
-                    saldo=saldo,
-                    categoria=categoria,
-                    cuit_detectado=cuit_det,
-                    proveedor_detectado=prov_det,
-                )
-            )
-
-        if descuadres > 0:
-            state.hallazgos.append(
-                Hallazgo(
-                    origen_skill=self.metadata.name,
-                    severidad=Severidad.CRITICA,
-                    categoria="DESCUADRE_SALDO_BANCO_USD",
-                    descripcion=f"Se detectaron {descuadres} descuadre(s) de saldo acumulado en CA USD.",
-                    referencia="extracto_bancario.xlsx / Caja de Ahorro USD",
-                )
-            )
-
-        state.movimientos_banco.extend(movimientos_usd)
-        return {"movimientos": len(movimientos_usd)}
-
-    def _vincular_devoluciones_rechazo(self, state: CierreMensualState) -> int:
-        por_op = {m.nro_operacion: m for m in state.movimientos_banco if m.nro_operacion}
-        vinculados = 0
-        for mov in state.movimientos_banco:
-            if mov.categoria != CategoriaMovimientoBanco.DEVOLUCION_RECHAZO:
-                continue
-            m_op = re.search(r"OP\s+(\d+)", normalizar_texto(mov.concepto))
-            if not m_op:
-                continue
-            op_orig = m_op.group(1)
-            orig = por_op.get(op_orig)
-            if orig and orig.debito == mov.credito:
-                orig.anulado_por_rechazo = True
-                orig.nro_operacion_vinculada = mov.nro_operacion
-                mov.anulado_por_rechazo = True
-                mov.nro_operacion_vinculada = orig.nro_operacion
-                vinculados += 1
-                state.hallazgos.append(
-                    Hallazgo(
-                        origen_skill=self.metadata.name,
-                        severidad=Severidad.ADVERTENCIA,
-                        categoria="TRANSFERENCIA_RECHAZADA",
-                        descripcion=(
-                            f"Transferencia '{orig.concepto}' ({orig.fecha.strftime('%d/%m/%Y')}, "
-                            f"OP {orig.nro_operacion}) por ARS {orig.debito:,.2f} fue rechazada y "
-                            f"devuelta el {mov.fecha.strftime('%d/%m/%Y')} (OP {mov.nro_operacion}). "
-                            "Se excluye como pago efectivo."
-                        ),
-                        referencia=f"OP {orig.nro_operacion} / OP {mov.nro_operacion}",
-                        monto_impacto=orig.debito,
-                        accion_sugerida="Confirmar nuevo CBU con el proveedor y reprogramar el pago.",
-                    )
-                )
-        return vinculados
-
-    def _cargar_retenciones(self, path: Path, state: CierreMensualState) -> None:
-        raw_bytes = path.read_bytes()
-        try:
-            contenido = raw_bytes.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            contenido = raw_bytes.decode("cp1252")
-
-        reader = csv.DictReader(contenido.splitlines(), delimiter=";")
-        for idx, row in enumerate(reader, start=2):
-            # Normalizar nombres de columnas (por tildes/espacios)
-            norm_row = {normalizar_texto(k): (v or "").strip() for k, v in row.items() if k}
-            fecha, _ = parsear_fecha(norm_row.get("FECHA", ""))
-            if fecha is None:
-                continue
-            cuit = normalizar_cuit(norm_row.get("CUIT RETENIDO", ""))
-            cbtes_raw = norm_row.get("COMPROBANTES", "")
-            cbtes_norm: list[str] = []
-            if cbtes_raw:
-                for token in re.split(r"[,;/]+", cbtes_raw):
-                    token = token.strip()
-                    if not token:
-                        continue
-                    tipo = normalizar_tipo_comprobante(token)
-                    pv, num = normalizar_pv_numero(token)
-                    if pv and num:
-                        cbtes_norm.append(f"{tipo.value} {pv}-{num}")
-                    else:
-                        cbtes_norm.append(token)
-            else:
-                state.hallazgos.append(
-                    Hallazgo(
-                        origen_skill=self.metadata.name,
-                        severidad=Severidad.ADVERTENCIA,
-                        categoria="RETENCION_SIN_COMPROBANTE",
-                        descripcion=(
-                            f"Retención {norm_row.get('IMPUESTO', '')} cert. "
-                            f"{norm_row.get('NRO CERTIFICADO', '')} a {norm_row.get('RAZON SOCIAL', '')} "
-                            f"({fecha.strftime('%d/%m/%Y')}) no especifica comprobante asociado."
-                        ),
-                        referencia=f"retenciones_practicadas.csv fila {idx}",
-                        monto_impacto=parsear_decimal(norm_row.get("IMPORTE RETENIDO", "0")),
-                        accion_sugerida="Imputar por base imponible / fecha en conciliación de pagos.",
-                    )
-                )
-
-            state.retenciones.append(
-                Retencion(
-                    fecha=fecha,
-                    nro_certificado=norm_row.get("NRO CERTIFICADO", ""),
-                    cuit_retenido=cuit,
-                    razon_social=norm_row.get("RAZON SOCIAL", ""),
-                    impuesto=norm_row.get("IMPUESTO", ""),
-                    base_imponible=parsear_decimal(norm_row.get("BASE IMPONIBLE", "0")),
-                    alicuota=parsear_decimal(norm_row.get("ALICUOTA", "0")),
-                    importe_retenido=parsear_decimal(norm_row.get("IMPORTE RETENIDO", "0")),
-                    comprobantes=cbtes_norm,
-                )
-            )
