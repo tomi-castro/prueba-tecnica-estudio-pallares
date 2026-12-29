@@ -70,95 +70,47 @@ Ninguna de las 6 *skills* importa el SDK de `google-genai` directamente: todas i
    - El modelo elegido debe soportar **visión multimodal** (para leer los 6 PDFs escaneados convertidos a PNG y la foto `.jpg` en `FacturasSkill`) y **salidas JSON estructuradas**.
    - Para forzar que el nuevo modelo regenere todas las salidas IA en lugar de reutilizar las anteriores, eliminar la carpeta local `.cache/` antes de ejecutar.
 
-#### Resumen de las 4 fases del pipeline (`ORDEN_FASES` en `src/conciliacion/orchestrator.py`)
-Cada *skill* declara en `SkillMetadata.fase` a qué etapa pertenece; el Orquestador las ejecuta en este orden:
-1. **`ingesta`** (`facturas`, `libro_compras`, `banco_retenciones`): lee, limpia y normaliza todas las fuentes heterogéneas (PDFs/imágenes, Libro IVA Compras, extracto bancario ARS/USD y retenciones CSV) hacia los modelos Pydantic de `CierreMensualState`.
-2. **`conciliacion_compras`** (`conciliacion_compras`): cruza comprobantes contra el Libro IVA Compras en dos niveles (exacto y aproximado), calcula ajustes fiscales por columna y genera diagnósticos IA para los ítems con anomalías.
-3. **`conciliacion_pagos`** (`conciliacion_pagos`): arma el universo de comprobantes exigibles (descontando NC y retenciones), los cruza contra los 84 pagos bancarios efectivos en dos pasadas (determinista + agente LLM con guardrail) y calcula cortes `30/11` vs `31/12` y diferencia de cambio USD.
-4. **`auditoria_reporte`** (invariantes globales + `reporte_auditor`): valida la consistencia contable de todos los pagos en el Orquestador, redacta el Resumen Ejecutivo con guardrail numérico y construye `salida/conciliacion_noviembre_2026.xlsx` con fórmulas vivas y caché `<v>`.
+#### Resumen de las 4 etapas del pipeline (`ORDEN_FASES`)
+Cada *skill* declara en qué etapa corre y de quién depende, y el Orquestador las ejecuta en orden:
+1. **`ingesta`** (`facturas`, `libro_compras`, `banco_retenciones`): lee, limpia y unifica todos los archivos de entrada en un formato común.
+2. **`conciliacion_compras`** (`conciliacion_compras`): compara el Libro IVA Compras contra las facturas recibidas, calcula ajustes fiscales y genera diagnósticos para las anomalías.
+3. **`conciliacion_pagos`** (`conciliacion_pagos`): arma las facturas exigibles (descontando notas de crédito y retenciones), las cruza contra los pagos del banco y calcula saldos al `30/11` y `31/12`.
+4. **`auditoria_reporte`** (control de invariantes + `reporte_auditor`): verifica que no falte ni sobre ningún pago, redacta el Resumen Ejecutivo y genera el Excel final.
 
-### 2. Diseño e implementación de la fase de ingesta
+### 2. Fase de ingesta: limpieza y normalización
 
-#### Paso A — Utilidades comunes de normalización (`src/conciliacion/parsing.py`)
-Para que todos los *skills* trabajen bajo una misma representación canónica:
-- **CUIT (`normalizar_cuit`):** unifica variantes sin guiones (`30762856489`) y con guiones (`30-76285648-9`) a `XX-XXXXXXXX-X`.
-- **Punto de venta y número (`normalizar_pv_numero`):** normaliza formatos como `5-16795`, `0001-15785` o `00004-00016291` al estándar `0004-00016291` para lograr claves idénticas entre PDFs y Excel.
-- **Tipo de comprobante (`normalizar_tipo_comprobante`):** unifica `FA`, `Factura A`, `FACT. (A)`, `COD. 01`, `NC A`, `COD. 03`, etc. al enum `TipoComprobante`.
-- **Importes (`parsear_decimal`):** convierte valores numéricos, formato argentino (`$ 1.917.992,75`, negativos entre paréntesis `(537.611,37)`) y formato anglosajón (`ARS 8,204,783.04`) a `Decimal` con 2 decimales.
-- **Fechas (`parsear_fecha`):** interpreta fechas nativas de Excel, `DD/MM/YYYY`, `YYYY-MM-DD`, `DD-Mon-YYYY` (`17-Nov-2026`), `DD/MM/YY` y advierte sobre fechas ambiguas potencialmente invertidas en `MM/DD/YYYY` dentro del período de cierre (ej. `11/05/2026` en el libro de noviembre → `05/11/2026`).
+Como los datos vienen en formatos muy distintos (Excel con subtotales, PDFs de 3 sistemas diferentes, escaneos, una foto y un CSV con otra codificación), el primer paso fue unificar todo en `parsing.py` (CUITs con guiones, números de factura a 4-8 dígitos, importes en formato argentino y anglosajón a `Decimal`, y detección de fechas invertidas en formato `MM/DD/YYYY`).
 
-#### Paso B — Skill `LibroComprasSkill` (`src/conciliacion/skills/libro_compras.py`)
-Parsea las 4 hojas de `data/libro_compras.xlsx` en orden de dependencia interna:
-1. **`Proveedores` (30):** construye el padrón maestro indexado por CUIT (razón social, condición IVA, moneda habitual y `Alias CBU`).
-2. **`Cotizaciones` (46):** carga cotizaciones diarias USD BNA comprador y vendedor.
-3. **`Pendientes Octubre` (32):** carga facturas impagas o con pago a cuenta al 31/10/2026 (calculando `saldo = total - pagado` cuando la fórmula Excel de la columna H viene sin caché bajo `openpyxl`).
-4. **`Noviembre` (63 registros):** omite `SUBTOTAL 1RA QUINCENA` y `TOTAL NOVIEMBRE`, normaliza cada fila y valida:
-   - **CUITs faltantes:** completa el CUIT faltante de fila 35 (*Telecomunicaciones Pampa*) cruzando por similitud de razón social contra `Proveedores` y emite una advertencia (`CUIT_FALTANTE_LIBRO`).
-   - **Validación de CUITs contra padrón (en vez de Módulo 11):** dado que los datos del ejercicio son ficticios, los CUITs no cumplen el dígito verificador AFIP; validar contra el padrón `Proveedores` permite detectar errores reales de tipeo sin falsos positivos (ej. fila 62 *Laboratorio Calidad Austral*: `30-60668276-0` vs `30-60368276-0`).
-   - **Control aritmético interno:** detecta filas donde `Neto + NoGravado + IVA + Percepciones != Total` (fila 37 *Seguridad Integral*: diferencia de `$360.000,00`; fila 42 *Serv. Informáticos Patagonia*: diferencia de `$100,00`).
+- **Libro de Compras (`libro_compras.py`):** lee las 4 hojas en orden (`Proveedores`, `Cotizaciones`, `Pendientes Octubre` y `Noviembre`). En `Pendientes Octubre` calcula `total - pagado` cuando la fórmula del Excel viene sin valor guardado. En `Noviembre` (63 filas) ignora los subtotales, completa un CUIT faltante buscando por nombre en el padrón y controla que cada fila sume bien. Para validar CUITs se cruza contra el padrón de `Proveedores` en vez de usar el dígito verificador de AFIP (Módulo 11), porque los datos de la prueba son ficticios y el Módulo 11 daba falsos positivos; así se detectan errores reales de carga (como el dígito mal tipeado de *Laboratorio Calidad Austral*).
+- **Banco y Retenciones (`banco_retenciones.py`):** limpia los movimientos de Cuenta Corriente ARS filtrando los cortes de página y encabezados, y los de de Caja de Ahorro USD, verificando fila por fila que el saldo acumulado cierre sin diferencias. Clasifica los gastos e impuestos bancarios (Ley 25.413, SIRCREB, comisiones, VEPs, sueldos) y reconoce al proveedor en cada transferencia por CUIT, Alias CBU o coincidencia aproximada de nombre (expandiendo abreviaturas como `DISTRIB.` o `MANT.`). También anula el par débito/devolución de la transferencia rechazada por CBU inexistente y carga las retenciones del CSV, avisando cuando faltan comprobantes asociados.
+- **Facturas (`facturas.py`):** procesa los archivos de `data/facturas/` y termina con los comprobantes fiscales reales y únicos
+  - Captura sin romperse el PDF corrupto (`Factura A 0004-00022981.pdf`) y descarta el remito (`FIR_23502.pdf`, no válido como factura).
+  - Lee los 58 PDFs digitales contemplando las 3 plantillas presentes (AFIP estándar con varias alícuotas de IVA, formato ERP en inglés y formato simple). Agrupa páginas por número de factura para separar PDFs con 2 facturas juntas (`transportes_andinos_nov.pdf`) y tolerar hojas invertidas, además de descartar duplicados físicos y avisar si una factura vino a otro CUIT o con error de suma interno (los `$100` de `servicios_fact_8951.pdf`). En Factura B no discrimina IVA porque un Responsable Inscripto no puede computarlo como crédito fiscal.
+  - Para los 6 PDFs escaneados y la foto `.jpg`, convierte la página a PNG (180 DPI) y usa Gemini Vision con salida validada, logrando `0,00` de diferencia en los 7 archivos.
 
-#### Paso C — Skill `BancoRetencionesSkill` (`src/conciliacion/skills/banco_retenciones.py`)
-Depende de `libro_compras` para disponer del padrón de proveedores y sus `Alias CBU`:
-1. **`Cuenta Corriente ARS` (2.890 movimientos):**
-   - Filtra cabecera, `SALDO ANTERIOR`, los 8 cortes de página (`SALDO TRANSPORTADO` + encabezados repetidos) y concatena las **63 filas de continuación de texto** (donde `Concepto` viene cortado a 34 caracteres).
-   - Verifica el cuadre del saldo acumulado movimiento a movimiento (cierre exacto sin diferencias).
-   - Clasifica cada movimiento en `CategoriaMovimientoBanco` separando pagos a proveedores del ruido operativo (cobranzas, Impuesto Ley 25.413, SIRCREB, comisiones e IVA s/comisión, AFIP VEPs F.931/F.2002, haberes, débitos automáticos y plazos fijos).
-   - Resuelve el proveedor de cada egreso mediante CUIT (`TRF INMEDIATA CUIT`), `Alias CBU` (`PAGO PROVEEDORES`) y *fuzzy matching* con expansión de abreviaturas argentinas (`DISTRIB.`, `MANT.`, `SERV.`, `IND.`) vía `rapidfuzz`. Todos los pagos por transferencia ARS/USD quedan asociados a su CUIT; únicamente los 3 `CHEQUE CLEARING` (sin beneficiario en el extracto) quedan para resolución en conciliación de pagos.
-   - Registra alerta informativa cuando `Fecha != Fecha Valor` por clearing de cheques.
-2. **Transferencias rechazadas y devoluciones:** detecta `DEVOLUCION TRANSF. RECHAZADA - CBU INEXISTENTE OP 737284486`, la cruza por `Nro. Operación` contra el débito original (`DEB. TRANSF TELECOMUNICACIONES OP-2188`), marca ambos como `anulado_por_rechazo=True` y genera un hallazgo `TRANSFERENCIA_RECHAZADA`.
-3. **`Caja de Ahorro USD` (12 movimientos):** parsea fechas en texto `DD/MM/YY` e `Importe` con signo (`+/-`), verifica el saldo acumulado en USD e identifica los 2 pagos en dólares a `NUBESOFT S.A.`.
-4. **`retenciones_practicadas.csv` (8 retenciones):** lee el archivo en UTF-8 (`utf-8-sig`) con fallback a `cp1252` y delimitador `;`, normaliza importes y alícuotas, y reporta las 2 retenciones de *Climatización Integral* sin comprobante asociado (`RETENCION_SIN_COMPROBANTE`).
+### 3. Fase de conciliación
 
-#### Paso D — Skill `FacturasSkill` (`src/conciliacion/skills/facturas.py`)
-Procesa los 66 archivos de `data/facturas/` (con soporte para `comprobante_asociado` en `Comprobante` para vincular Notas de Crédito):
-1. **PDFs corruptos (1):** captura el error al abrir `Factura A 0004-00022981.pdf` sin interrumpir el pipeline y registra hallazgo crítico `ARCHIVO_CORRUPTO`.
-2. **PDFs digitales con texto embebido (58):** soporta las **3 plantillas presentes**:
-   - *AFIP/ARCA estándar (`COD. XX`):* extrae múltiples alícuotas de IVA sumadas (`27%`, `21%`, `10,5%`), percepciones (`Importe Otros Tributos`), moneda extranjera (`USD`/`EUR`), tipo de cambio y `Comprobante asociado`. En Factura B/C sin IVA discriminado asigna el `Subtotal` a `no_gravado_exento` (una Factura B recibida por un Responsable Inscripto no genera crédito fiscal computable).
-   - *ERP moderno:* formato `FACT. (A) N° ...`, fecha `DD-Mon-YYYY` e importes en formato anglosajón (`8,204,783.04`).
-   - *Plantilla simple:* fecha `YYYY/MM/DD` y datos del emisor al pie.
-3. **Agrupación inteligente de páginas y controles fiscales:**
-   - Agrupa páginas por `(Punto de Venta, Comp. Nro)`: separa automáticamente `transportes_andinos_nov.pdf` (2 facturas distintas en 1 PDF) y tolera páginas invertidas (`Factura A 0003-00004072.pdf`).
-   - Excluye `FIR_23502.pdf` por ser un Remito (`COD. 91`, *Documento no válido como factura*).
-   - Detecta duplicado físico (`papelera_factura.pdf` == `papelera_del_sur_FA_0004-00016291.pdf`), factura emitida a otro CUIT receptor (`FC_0002-00002674.pdf`), comprobantes fuera del período `2026-11` y el error aritmético propio de `servicios_fact_8951.pdf` (`$100,00` de diferencia entre suma de conceptos y total impreso).
-4. **PDFs escaneados (6) + imagen `.jpg` (1):** se renderizan las páginas escaneadas a PNG (180 DPI) con `pymupdf` y se extraen con **Gemini Vision (`gemini-3.5-flash-lite`)** hacia un esquema Pydantic con campos numéricos tipados (`float`) y caché local `.cache/facturas_vision.json`. En la prueba real contra la API, los 7 archivos se extrajeron con `dif=0.00` al centavo (incluyendo la detección automática de que `scan_5987.pdf` es un escaneo duplicado de `Factura A 0005-00004644.pdf`), y el *backoff* exponencial absorbió 3 errores transitorios `503 UNAVAILABLE` sin fallar.
+- **Compras vs. Comprobantes (`conciliacion_compras.py`):** primero aísla filas repetidas dentro del propio Libro (como el duplicado de *Alquileres Ind. Oeste*) con ajuste negativo total. Luego cruza Libro contra PDFs en dos niveles: primero exacto por clave, y después aproximado para atrapar errores de tipeo en el Punto de Venta o el CUIT (*Transportes del Litoral* y *Laboratorio Calidad Austral*). Compara columna por columna cada par (detectando IVA indebido en Factura B, el error de `$360.000`, percepciones omitidas, redondeos y conversiones USD/EUR), clasifica lo que quedó suelto (factura omitida de *Limpieza Total*, 2 facturas sin respaldo válido, 1 de otro receptor y 1 de diciembre) y manda solo los **15 ítems con anomalías** a Gemini para redactar el diagnóstico contable.
+- **Pagos y Pendientes (`conciliacion_pagos.py`):** reúne los **92 comprobantes exigibles** (32 pendientes de octubre + compras válidas de noviembre + factura de diciembre con saldo `0` al `30/11`), aplica las 4 Notas de Crédito y las 8 retenciones (las 2 sin número de factura se asocian por coincidencia única entre Base Imponible y Neto Gravado del mismo proveedor). Luego cruza los 84 pagos efectivos en dos pasadas:
+  1. **Pasada determinista (77/84 pagos):** asigna por referencia explícita, coincidencia única de proveedor e importe (incluyendo pagos en USD, pago de factura en EUR desde pesos, parciales y redondeos ≤ `$1`), y detecta el pago duplicado a *Mant. Edilicio Sur* (`$1.482.310,55`) y el saldo a favor de *Envases Litoral* (`$537.611,37` por NC posterior al pago).
+  2. **Pasada con IA + control aritmético (7 pagos restantes):** Gemini resuelve los 3 pagos agrupados de varias facturas y los 2 cheques sin beneficiario identificables por importe y fecha, dejando sin match los 2 pagos sin factura asociada. Ninguna propuesta de la IA se acepta sin pasar antes por una validación aritmética estricta en Python (y si no hay API key, un fallback determinista resuelve los mismos casos).
+  Por último, separa pagos de noviembre vs. diciembre (corte `30/11` vs `31/12`) y calcula la diferencia de cambio en pesos de los pagos en USD.
+- **Control global antes del reporte (`orchestrator.py`):** antes de armar el Excel, el Orquestador hace una auditoría independiente sobre los 84 pagos efectivos para garantizar que ninguna operación bancaria esté aplicada de más y que no haya quedado ningún pago "perdido".
 
-### 3. Diseño e implementación de la fase de conciliación
+### 4. Diseño del Excel final (`reporte_auditor.py`, `excel_styles.py` y `excel_cache.py`)
 
-#### Skill `ConciliacionComprasSkill` (`src/conciliacion/skills/conciliacion_compras.py`)
-- **Detección de duplicados internos:** detecta y aísla filas repetidas dentro del propio Libro (`FA 0003-00021242` de *Alquileres Ind. Oeste*, fila 44) con ajuste negativo completo.
-- **Cruce en dos niveles:**
-  1. *Exacto* por clave normalizada (`CUIT|Tipo|PV-Número`).
-  2. *Aproximado* para detectar errores de tipeo en la clave: emparejó `Transportes del Litoral` (PV `0003` en Libro vs `0002` en PDF) y `Laboratorio Calidad Austral` (CUIT `30-60668276-0` en Libro vs `30-60368276-0` en PDF).
-- **Control columna por columna e impacto fiscal:** compara `Neto Gravado`, `No Gravado/Exento`, `IVA`, `Percepciones`, `Total`, `Fecha`, conversiones `USD` contra la hoja `Cotizaciones` (TC BNA vendedor) y `EUR` contra el tipo de cambio impreso en el comprobante o registrado en el Libro. Detecta IVA indebido en Factura B (`-$165.095,23` en *Química del Plata*), error de transposición (`-$360.000,00` en *Seguridad Integral*), percepción omitida (`+$21.762,40` en *Envases Litoral*), redondeo (`+$0,02` en *Catering Oeste*), factura omitida del libro (`+$151.181,03` en *Limpieza Total*), comprobantes sin respaldo/corrupto (*Consultora Delta* y *Mant. Edilicio Sur*), factura de otro receptor (`FC_0002-00002674.pdf`) y comprobantes de otro período (28/10 y 01/12).
-- **Escalamiento IA en lote:** envía únicamente los 15 ítems no-`OK` a Gemini (`resolve_escalated()`) para generar un diagnóstico contable accionable para cada discrepancia.
+El entregable `salida/conciliacion_noviembre_2026.xlsx` se pensó para el trabajo diario de un contador, con **6 hojas vinculadas por fórmulas vivas** (`SUM`, `SUMIF`, `SUMIFS`, `COUNTIF`, `COUNTIFS`) y sin mezclar nunca monedas (`ARS`, `USD` y `EUR` siempre por separado):
 
-#### Skill `ConciliacionPagosSkill` (`src/conciliacion/skills/conciliacion_pagos.py`)
-- **Universo exigible (92 comprobantes):** consolida las 32 facturas de `Pendientes Octubre` (ya normalizadas por `LibroComprasSkill`), las facturas/ND válidas de noviembre (excluyendo duplicados y otro receptor) y la factura de diciembre `FA 0003-00001597` (con `saldo_al_cierre_nov = 0` por haberse emitido el `01/12`).
-- **Aplicación automática de NC y Retenciones:** descuenta las 4 Notas de Crédito a sus facturas asociadas (dejando `COMPENSADA_NC` en *Gráfica Moderna* y detectando `SALDO_A_FAVOR` de `$537.611,37` en *Envases Litoral* porque la factura se pagó el 17/11 antes de recibir la NC el 18/11) y aplica las 8 retenciones (imputando las 2 de *Climatización Integral* sin nro. de factura por coincidencia exacta de `Base Imponible == Neto Gravado`).
-- **Pasada 1 (determinista):** resuelve 77/84 pagos efectivos por referencia explícita `FC`, coincidencia `CUIT + importe` (incluyendo pagos parciales/en cuotas, pagos USD en `CA_USD`, pago EUR cancelado en ARS, redondeos ≤ `$1,00` y el pago de `$1.062.920,91` en *Serv. Informáticos Patagonia*), detecta pagos anticipados y marca `PAGO_DUPLICADO` en *Mant. Edilicio Sur* (`FA 0003-00009693`, pagada el 15/12 y repetida el 21/12).
-- **Pasada 2 (Agente LLM + Guardrail aritmético en Python + fallback determinista):** los 7 pagos restantes se escalan a `resolve_escalated()`. Gemini resolvió los 5 casos complejos (los 3 pagos agrupados de *Papelera del Sur*, *Química del Plata* y *Transportes Andinos*, y los 2 cheques `CHEQUE CLEARING` identificables por importe exacto y fecha) y dejó correctamente sin match los 2 pagos sin factura (`OP 256632161` a CUIT desconocido y `CHEQUE CLEARING N° 18022617`). Cada propuesta del LLM pasa por validación aritmética estricta en Python antes de aceptarse.
-- **Corte contable y Diferencia de Cambio:** separa `pagado_en_noviembre`, `pagado_en_diciembre`, `saldo_al_cierre_nov` (al 30/11) y `saldo_pendiente` (al 31/12), y calcula la diferencia de cambio en ARS de los pagos USD de *Nubesoft* contra el TC BNA vendedor del `16/11/2026` (`+$41.219,96` y `-$28.795,10`).
+1. **`Resumen Ejecutivo`:** cuadre del Libro IVA original vs. ajustes para `F.2002`, distribución de estados, deuda por moneda al `30/11` y `31/12`, y el Resumen Ejecutivo redactado por IA.
+2. **`Compras vs Comprobantes`:** los 66 ítems ordenados con las anomalías arriba, ajustes por columna y diagnóstico contable.
+3. **`Pagos y Pendientes`:** los 92 comprobantes exigibles con fórmulas por fila, método de cruce (`determinista` o `agente_llm`), operaciones bancarias y diferencia de cambio.
+4. **`Cta Cte por Proveedor`:** los 30 proveedores consolidados dinámicamente desde `Pagos y Pendientes`.
+5. **`Hallazgos y Banco`:** las 34 alertas ordenadas por severidad, pagos no identificados, transferencia rechazada y resumen de gastos/impuestos bancarios.
+6. **`Retenciones y Bitácora`:** las 8 retenciones practicadas y el registro paso a paso de lo que ejecutó cada skill.
 
-#### Compuerta de invariantes globales (`OrquestadorCierre._verificar_invariantes`)
-Antes de iniciar la fase `auditoria_reporte`, el Orquestador (`src/conciliacion/orchestrator.py`) audita de forma independiente la consistencia global sobre `state.pagos_efectivos_proveedores`: verifica que ninguna operación bancaria esté sobre-imputada por encima de su débito real y que el 100% de los 84 pagos efectivos quede asignado o listado en `pagos_no_identificados`.
-
-### 4. Diseño del entregable Excel (`ReporteAuditorSkill` — `src/conciliacion/skills/reporte_auditor.py` + `excel_styles.py`)
-El archivo `salida/conciliacion_noviembre_2026.xlsx` se diseñó pensando en el flujo real de trabajo de un contador al cerrar el mes, estructurado en **6 hojas vinculadas mediante fórmulas de Excel** (`=SUM`, `=SUMIF`, `=SUMIFS`, `=COUNTIF`, `=COUNTIFS`) sin mezclar nunca monedas (`ARS`, `USD` y `EUR` suman por separado):
-1. **`Resumen Ejecutivo`:** cuadre del Libro IVA Compras original vs. ajustes vs. base validada para `F.2002`, distribución de estados, resumen de pagos y deuda por moneda con doble corte (`30/11/2026` y `31/12/2026`), distribución de estados de pago y **Resumen Ejecutivo** redactado por Gemini con caché local (`.cache/resumen_ejecutivo.json`) bajo el guardrail numérico detallado abajo.
-2. **`Compras vs Comprobantes`:** detalle completo de los 66 ítems ordenados priorizando anomalías, con importes del Libro, PDF, ajustes por columna fiscal (`Neto`, `No Gravado`, `IVA`, `Percepciones`, `Total`), detalle de diferencias y diagnóstico contable IA.
-3. **`Pagos y Pendientes`:** detalle de los 92 comprobantes exigibles con fórmulas por fila (`Neto a Pagar`, `Saldo al 30/11`, `Total Pagado Banco`, `Saldo al 31/12`), `Diferencia de Cambio (ARS)`, `Nro. Operación` bancaria, `Método Match` (`determinista` vs `agente_llm`) y totales separados por moneda.
-4. **`Cta Cte por Proveedor`:** cuenta corriente consolidada de los 30 proveedores vinculada dinámicamente con `SUMIFS`/`COUNTIFS` hacia `Pagos y Pendientes`.
-5. **`Hallazgos y Banco`:** todas las alertas priorizadas (`CRITICA` → `ADVERTENCIA` → `INFO`), pagos no identificados, transferencias rechazadas/devueltas y resumen de otros movimientos bancarios por categoría (Ley 25.413, SIRCREB, comisiones, IVA s/comisiones, VEPs AFIP, haberes, servicios e inversiones).
-6. **`Retenciones y Bitácora`:** detalle de las 8 retenciones practicadas (con su imputación por Base Imponible cuando falta el nro. de comprobante) y bitácora completa de ejecución del Orquestador y cada skill.
-
-**Caché automático de valores de fórmulas (`src/conciliacion/excel_cache.py`):**
-Al abrir el `.xlsx` generado por `openpyxl` desde visores móviles o web rápidos (WhatsApp, Gmail, Android/iOS), las celdas con fórmulas se mostraban en `0` porque `openpyxl` escribe la etiqueta `<f>` (fórmula viva) pero deja vacía la etiqueta `<v>` (valor precalculado), y esos visores no ejecutan un motor de cálculo como Excel de escritorio o LibreOffice.
-- **Solución:** tras `wb.save()`, `inyectar_cache_formulas()` evalúa en Python puro con `Decimal` las **846 fórmulas** del libro (`SUM`, `SUMIF`, `SUMIFS`, `COUNTIF`, `COUNTIFS` y operaciones `+/-`, con resolución recursiva entre hojas) e inyecta únicamente el `<v>` correspondiente en el XML del `.xlsx` sin tocar fórmulas, estilos ni formatos.
-
-**Guardrail numérico sobre el Resumen Ejecutivo IA (`_validar_importes_resumen`):**
-Durante las pruebas en vivo se detectó que un LLM liviano redactando en texto libre podía alterar un dígito al re-formatear montos crudos o mezclar categorías independientes de compras. Para impedir cualquier alucinación numérica en el Excel final, se implementaron capas de control en `ReporteAuditorSkill`:
-- **Totales pre-formateados y alineados con las tablas:** todos los importes se envían en el JSON ya formateados en notación argentina (`_fmt_ar()`, ej. `146.389.011,45`), incluyendo explícitamente tanto los **saldos netos** que muestra la Tabla 3 (`ARS 69.212.610,06` al 30/11 y `ARS 7.987.861,66` al 31/12) como la **deuda bruta**, los **saldos a favor** y el desglose mutuamente excluyente de las 15 anomalías de compras.
-- **Fallback seguro:** si el modelo altera o inventa siquiera un importe, el texto IA se descarta automáticamente con una advertencia en el log y se escribe en el Excel el resumen determinista construido directamente desde los totales en `Decimal`.
+Dos detalles prácticos que resolvimos sobre el Excel:
+- **Que se vea bien también desde el celular (`excel_cache.py`):** `openpyxl` guarda las fórmulas pero no su resultado precalculado, así que al abrir el archivo en WhatsApp, Gmail o el celular muchas celdas aparecían en `0`. Para evitarlo sin perder las fórmulas vivas ni instalar programas pesados, un pequeño evaluador en Python calcula las **846 fórmulas** y guarda su resultado dentro del `.xlsx`.
+- **Control automático sobre la redacción IA:** como un modelo liviano puede alterar un dígito al redactar texto libre, todos los totales se envían ya formateados y alineados con las tablas, y antes de escribir el resumen en el Excel Python verifica que cada importe mencionado exista en los datos auditados; si detecta cualquier desvío, usa automáticamente el resumen determinista exacto.
 
 ## Uso de IA para programar
 
